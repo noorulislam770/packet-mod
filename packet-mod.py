@@ -13,7 +13,7 @@ Usage:
                           [workers=N] [mirror=TARGET ...] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
     TARGET is nt:PORT (a Napatech port) or a network interface name.
         (napatech mode, see "Napatech mode" below)
-    python3 packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]
+    python3 packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]
         (HTTP API + web UI, see "Serve mode" below)
 
 PROTOCOL can also be a stack of layers joined with "+", OUTERMOST FIRST: "vlan+vxlan" is
@@ -149,10 +149,16 @@ Serve mode (HTTP API + web UI):
     targets or the number of workers restarts the workers. The API runs in threads of
     the main process and the senders in their own processes, so the API never slows
     the packet path. config=FILE loads the settings at start and saves every change.
+    With "mode": "pcap" it replays a capture file instead, on the same targets
+    (ntpcap_replay for nt:PORT, tcpreplay for interfaces) at original timing, a bit rate,
+    x=N, pps=N or topspeed. The file is uploaded through the UI / POST /api/files (kept in
+    uploads=DIR, default ./uploads next to the script) or picked with the server-side
+    file browser, which shows folders and pcap / pcapng files under browse=DIR (default /).
     There is NO authentication: run it on trusted lab networks only.
       GET /api/state, GET /api/stats?since=T, GET|PUT|PATCH /api/config,
       POST /api/start, POST /api/stop, POST /api/layers, DELETE /api/layers/<pos|name>,
-      GET /api/protocols, GET /api/targets      (GET /api lists them)
+      GET /api/protocols, GET /api/targets, GET|POST /api/files, DELETE /api/files/<name>,
+      GET /api/browse?path=D, GET /api/pcapinfo?path=F      (GET /api lists them)
 """
 import errno
 import math
@@ -1431,6 +1437,11 @@ def write_retimed_pcap(src, dst, mode, value, overhead):
     return write_timed_pcap(iter_pcap(src), dst, mode, value, overhead)
 
 
+def write_retimed_pcap_records(records, dst, mode, value, overhead):
+    """write_retimed_pcap for records already read (e.g. a cancellable iterator)."""
+    return write_timed_pcap(records, dst, mode, value, overhead)
+
+
 def generated_records(cfg, size_bytes, counts=None):
     """Random traffic from the replay-mode generator, as pcap records, until size_bytes of frames.
     Group numbers count up from 0, so every fragment group in the file has its own (src, dst, ID).
@@ -1698,16 +1709,23 @@ def napatech_main(args):
 
 
 # --------------------------------------------------------------------------
-# serve mode: HTTP API + web UI to run and reconfigure the generator while it runs
-#   packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]
-# The API runs in threads of this process; the senders are separate worker processes
-# (as in replay mode), so serving requests never slows the packet path.
+# serve mode: HTTP API + web UI to run and reconfigure the generator while it runs, or to
+# replay a pcap (uploaded, or picked with the server-side file browser) on the targets
+#   packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]
+# The API runs in threads of this process; the senders are separate processes (generator
+# workers, or ntpcap_replay / tcpreplay), so serving requests never slows the packet path.
 # --------------------------------------------------------------------------
 SERVE_LISTEN = "0.0.0.0:8080"
 SERVE_HISTORY = 600                       # seconds of 1 s stats samples kept for the UI chart
-WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
-DEFAULT_SETTINGS = {"layers": ["gre"], "rate": "100M", "wire": False, "fragment_percent": 0, "mtu": 1500,
-                    "workers": 0, "targets": [], "duration": 0}
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(SCRIPT_DIR, "web")
+UPLOAD_DIR = os.path.join(SCRIPT_DIR, "uploads")
+PCAP_EXTENSIONS = (".pcap", ".pcapng", ".cap", ".dmp")
+PCAP_INFO_SECONDS = 3.0                   # time limit for scanning a file for /api/pcapinfo
+TOOL_LOG_LINES = 200
+DEFAULT_SETTINGS = {"mode": "generate", "layers": ["gre"], "rate": "100M", "wire": False, "fragment_percent": 0,
+                    "mtu": 1500, "workers": 0, "targets": [], "duration": 0,
+                    "pcap_file": "", "pcap_speed": "original", "loop": 1, "nocache": False}
 PROTOCOL_INFO = {
     "vlan": "IEEE 802.1Q tag", "qinq": "IEEE 802.1ad S-tag + C-tag", "vntag": "Cisco VN-Tag (0x8926)",
     "fabricpath": "Cisco FabricPath (0x8903)", "trill": "TRILL, RFC 6325 (0x22F3)",
@@ -1718,13 +1736,73 @@ PROTOCOL_INFO = {
 }
 
 
+def parse_pcap_speed(text):
+    """'original' | 'topspeed' | '4G' | 'x=10' | 'pps=100000' -> (mode, value) for write_retimed_pcap."""
+    t = str(text).strip().lower().replace(" ", "")
+    if t in ("", "original", "orig", "asis"):
+        return "original", 0.0
+    if t in ("topspeed", "top", "max", "linerate"):
+        return "top", 0.0
+    try:
+        if t.startswith(("x=", "x", "multiplier=")):
+            value = float(t.split("=", 1)[1] if "=" in t else t[1:])
+            mode = "multiply"
+        elif t.startswith("pps="):
+            mode, value = "pps", float(t[4:])
+        else:
+            mode, value = "rate", parse_rate(t)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise ValueError("bad pcap_speed '%s' (original, topspeed, 4G, x=10, pps=100000)" % text)
+    return mode, value
+
+
+def pcap_magic(path):
+    """'pcap' / 'pcapng' / None from the first 4 bytes."""
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return None
+    return "pcapng" if magic == PCAPNG_MAGIC else "pcap" if magic in PCAP_MAGICS else None
+
+
+def pcap_info(path, limit=PCAP_INFO_SECONDS):
+    """Packets, bytes, duration and average rate of a capture (partial if it takes longer than limit)."""
+    kind = pcap_magic(path)
+    if not kind:
+        raise ValueError("%s is not a pcap or pcapng file" % path)
+    frames = nbytes = 0
+    first = last = None
+    t_end = time.monotonic() + limit
+    partial = False
+    try:
+        for ts, data, _ in iter_pcap(path):
+            frames += 1
+            nbytes += len(data)
+            first = ts if first is None else first
+            last = ts
+            if not frames % 4096 and time.monotonic() > t_end:
+                partial = True
+                break
+    except (ValueError, struct.error) as e:
+        raise ValueError("cannot read %s: %s" % (path, e))
+    span = (last - first) / 1e9 if frames > 1 else 0.0
+    return {"path": path, "format": kind, "size": os.path.getsize(path), "frames": frames, "bytes": nbytes,
+            "duration_s": round(span, 6), "avg_gbps": round(nbytes * 8 / span / 1e9, 4) if span > 0 else None,
+            "partial": partial}
+
+
 def settings_to_cfg(settings):
-    """API settings (JSON) -> (generator cfg, normalized settings). Raises ValueError."""
+    """API settings (JSON) -> (cfg, normalized settings). Raises ValueError."""
     s = dict(DEFAULT_SETTINGS)
     unknown = set(settings) - set(DEFAULT_SETTINGS)
     if unknown:
         raise ValueError("unknown setting(s): %s" % ", ".join(sorted(unknown)))
     s.update(settings)
+    if s["mode"] not in ("generate", "pcap"):
+        raise ValueError("mode must be 'generate' or 'pcap'")
     layers = parse_layers(s["layers"])
     try:
         rate = float(s["rate"]) if isinstance(s["rate"], (int, float)) else parse_rate(str(s["rate"]))
@@ -1737,23 +1815,39 @@ def settings_to_cfg(settings):
     except ValueError:
         raise ValueError("bad fragment_percent '%s' (0..100)" % s["fragment_percent"])
     share = parse_share(str(s["fragment_percent"]))
-    mtu, workers, duration = int(s["mtu"]), int(s["workers"]), float(s["duration"])
+    mtu, workers, duration, loops = int(s["mtu"]), int(s["workers"]), float(s["duration"]), int(s["loop"])
     if not 576 <= mtu <= 16000:
         raise ValueError("mtu must be 576..16000")
-    if workers < 0 or duration < 0:
-        raise ValueError("workers and duration must be >= 0")
+    if workers < 0 or duration < 0 or loops < 0:
+        raise ValueError("workers, duration and loop must be >= 0 (loop 0 = until stopped)")
     if isinstance(s["targets"], str):
         s["targets"] = [t for t in s["targets"].replace(",", " ").split() if t]
     targets = [parse_target(str(t)) for t in s["targets"]]
     if len(set(targets)) != len(targets):
         raise ValueError("a target is listed twice")
-    cfg = {"layers": layers, "name": stack_label(layers), "frag_share": share, "fragment": share > 0, "mtu": mtu,
-           "rate": rate, "overhead": WIRE_OVERHEAD if s["wire"] else 0, "duration": duration, "workers": workers,
-           "targets": targets, "mirrors": []}
+    speed = parse_pcap_speed(s["pcap_speed"])
+    pcap_file = str(s["pcap_file"] or "")
+    if pcap_file:
+        pcap_file = os.path.abspath(pcap_file)
+    cfg = {"mode": s["mode"], "layers": layers, "name": stack_label(layers), "frag_share": share,
+           "fragment": share > 0, "mtu": mtu, "rate": rate, "overhead": WIRE_OVERHEAD if s["wire"] else 0,
+           "duration": duration, "workers": workers, "targets": targets, "mirrors": [],
+           "pcap_file": pcap_file, "pcap_speed": speed, "loop": loops, "nocache": bool(s["nocache"])}
     s.update(layers=layers, rate=s["rate"] if isinstance(s["rate"], str) else rate, wire=bool(s["wire"]),
-             fragment_percent=share * 100, mtu=mtu, workers=workers, duration=duration,
-             targets=[t if k == "if" else "nt:%d" % t for k, t in targets])
+             fragment_percent=share * 100, mtu=mtu, workers=workers, duration=duration, loop=loops,
+             targets=[t if k == "if" else "nt:%d" % t for k, t in targets], pcap_file=pcap_file,
+             nocache=bool(s["nocache"]), pcap_speed=str(s["pcap_speed"]))
     return cfg, s
+
+
+def describe_pcap(cfg):
+    mode, value = cfg["pcap_speed"]
+    speed = {"original": "original timing", "top": "line rate", "multiply": "%gx original timing" % value,
+             "pps": "%s packets/s" % format(value, ",.0f"),
+             "rate": "%.3f Gbit/s (%s)" % (value / 1e9, "wire rate" if cfg["overhead"] else "frame bytes")}[mode]
+    return "replay %s at %s, %s" % (os.path.basename(cfg["pcap_file"]) or "(no file)", speed,
+                                    "looping" if cfg["loop"] == 0 else "%d pass%s" % (cfg["loop"],
+                                                                                    "es" if cfg["loop"] > 1 else ""))
 
 
 def live_part(cfg):
@@ -1802,15 +1896,32 @@ def list_interfaces():
     return out
 
 
-class Controller:
-    """Owns the settings and the running workers; every method is safe to call from API threads."""
+def file_entry(path):
+    st = os.stat(path)
+    return {"name": os.path.basename(path), "path": path, "size": st.st_size, "mtime": int(st.st_mtime)}
 
-    def __init__(self, settings=None, save_path=None):
+
+def safe_upload_name(name):
+    """A plain file name (no directories) with a pcap extension, from what the browser sent."""
+    import re
+    base = os.path.basename(str(name).replace("\\", "/")).strip()
+    base = re.sub(r"[^A-Za-z0-9._+-]", "_", base).lstrip(".") or "upload.pcap"
+    if not base.lower().endswith(PCAP_EXTENSIONS):
+        base += ".pcap"
+    return base[:200]
+
+
+class Controller:
+    """Owns the settings and what is running; every method is safe to call from API threads."""
+
+    def __init__(self, settings=None, save_path=None, upload_dir=UPLOAD_DIR, browse_root="/"):
         import collections
         import threading
         self.lock = threading.RLock()
         self.settings = settings_to_cfg(settings or {})[1]
         self.save_path = save_path
+        self.upload_dir = os.path.abspath(upload_dir)
+        self.browse_root = os.path.realpath(browse_root)
         self.run = None
         self.history = collections.deque(maxlen=SERVE_HISTORY)
         self.message = "stopped"
@@ -1825,6 +1936,8 @@ class Controller:
             cfg, _ = settings_to_cfg(self.settings)
             if not cfg["targets"]:
                 raise ValueError("no target: add an interface or nt:PORT to targets")
+            if cfg["mode"] == "pcap":
+                return self._start_pcap(cfg)
             err = check_targets(cfg["targets"], cfg["rate"])
             if err:
                 raise ValueError(err)
@@ -1842,24 +1955,135 @@ class Controller:
                      for i in range(workers)]
             for p in procs:
                 p.start()
-            self.run = {"cfg": cfg, "workers": workers, "procs": procs, "stats": stats, "stop": stop, "live": live,
-                        "version": version, "started": time.time(), "last": None, "totals": None}
+            self.run = {"kind": "generate", "cfg": cfg, "workers": workers, "procs": procs, "stats": stats,
+                        "stop": stop, "live": live, "version": version, "started": time.time(), "last": None}
             self.message = "running %s on %s, %d worker(s)" % (describe(cfg), ", ".join(
                 target_label(t) for t in cfg["targets"]), workers)
             print(self.message, flush=True)
+
+    def _start_pcap(self, cfg):
+        """Check the file and the tools now; retime (if needed) and launch in a background thread."""
+        import collections
+        import threading
+        path = cfg["pcap_file"]
+        if not path:
+            raise ValueError("no pcap file selected: upload one or pick one with the file browser")
+        if not os.path.isfile(path):
+            raise ValueError("pcap file not found: %s" % path)
+        if not pcap_magic(path):
+            raise ValueError("%s is not a pcap or pcapng file" % path)
+        mode, value = cfg["pcap_speed"]
+        replay_commands(path, cfg["targets"], cfg["loop"], cfg["nocache"], False)   # raises if a tool is missing
+        err = check_targets(cfg["targets"])
+        if err:
+            raise ValueError(err)
+        run = {"kind": "pcap", "cfg": cfg, "state": "preparing", "procs": [], "tmp": None,
+               "cancel": threading.Event(), "started": time.time(), "info": None, "error": None,
+               "log": collections.deque(maxlen=TOOL_LOG_LINES), "replay_started": None}
+        self.run = run
+        self.message = "preparing: %s on %s" % (describe_pcap(cfg), ", ".join(target_label(t) for t in cfg["targets"]))
+        print(self.message, flush=True)
+        threading.Thread(target=self._pcap_thread, args=(run,), name="pcap-replay", daemon=True).start()
+
+    def _pcap_thread(self, run):
+        import subprocess
+        import threading
+        cfg = run["cfg"]
+        path = cfg["pcap_file"]
+        mode, value = cfg["pcap_speed"]
+        try:
+            if mode == "original":
+                send_path = path
+                info = pcap_info(path)
+                run["info"] = {"frames": info["frames"], "bytes": info["bytes"], "per_pass_s": info["duration_s"],
+                               "partial": info["partial"]}
+            else:
+                send_path, _ = scratch_pcap(False, None)
+                run["tmp"] = send_path
+
+                def records():
+                    for i, rec in enumerate(iter_pcap(path)):
+                        if not i % 4096 and run["cancel"].is_set():
+                            raise RuntimeError("cancelled")
+                        yield rec
+                frames, nbytes, span, truncated = write_retimed_pcap_records(records(), send_path, mode, value,
+                                                                             cfg["overhead"])
+                if not frames:
+                    raise ValueError("no packets in %s" % path)
+                run["info"] = {"frames": frames, "bytes": nbytes, "per_pass_s": round(span / 1e9, 6),
+                               "partial": False, "truncated": truncated}
+            cmds = replay_commands(send_path, cfg["targets"], cfg["loop"], cfg["nocache"], mode == "top")
+            with self.lock:
+                if run["cancel"].is_set() or self.run is not run:
+                    raise RuntimeError("cancelled")
+                for label, cmd in cmds:
+                    run["log"].append("$ " + " ".join(cmd))
+                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                    run["procs"].append((label, p))
+                    threading.Thread(target=self._read_tool, args=(run, label, p), daemon=True).start()
+                run["state"] = "replaying"
+                run["replay_started"] = time.time()
+                self.message = "replaying: %s on %s" % (describe_pcap(cfg), ", ".join(label for label, _ in cmds))
+                print(self.message, flush=True)
+        except Exception as e:                   # noqa: BLE001 - reported to the UI, the server keeps going
+            with self.lock:
+                if self.run is run:
+                    run["error"] = str(e)
+                    self._cleanup_pcap(run)
+                    self.run = None
+                    self.message = "pcap replay failed: %s" % e if str(e) != "cancelled" else "stopped"
+                    print(self.message, flush=True)
+
+    @staticmethod
+    def _read_tool(run, label, proc):
+        """Keep the last lines a replay tool prints (progress lines end in \\r) for the UI."""
+        buf = b""
+        while True:
+            chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            parts = buf.replace(b"\r", b"\n").split(b"\n")
+            buf = parts.pop()
+            for line in parts:
+                text = line.decode(errors="replace").rstrip()
+                if text:
+                    run["log"].append("[%s] %s" % (label, text))
+        if buf.strip():
+            run["log"].append("[%s] %s" % (label, buf.decode(errors="replace").strip()))
+
+    def _cleanup_pcap(self, run):
+        run["cancel"].set()
+        for _, p in run["procs"]:
+            if p.poll() is None:
+                p.send_signal(signal.SIGINT)    # the tools stop cleanly and print their totals
+        for label, p in run["procs"]:
+            try:
+                p.wait(10)
+            except Exception:                    # noqa: BLE001
+                p.kill()
+                p.wait()
+            run["log"].append("[%s] exited with %s" % (label, p.returncode))
+        if run["tmp"] and os.path.exists(run["tmp"]):
+            os.unlink(run["tmp"])
+            run["tmp"] = None
+        self.last_pcap = run
 
     def stop(self, message="stopped"):
         with self.lock:
             run, self.run = self.run, None
             if not run:
                 return
-            run["stop"].set()
-            for p in run["procs"]:
-                p.join(5)
-                if p.is_alive():
-                    p.kill()
-                    p.join()
-            self._sample(run)
+            if run["kind"] == "pcap":
+                self._cleanup_pcap(run)
+            else:
+                run["stop"].set()
+                for p in run["procs"]:
+                    p.join(5)
+                    if p.is_alive():
+                        p.kill()
+                        p.join()
+                self._sample(run)
             self.message = message
             print(message, flush=True)
 
@@ -1874,10 +2098,15 @@ class Controller:
             run = self.run
             if not run:
                 return "saved"
-            restart = (cfg["targets"] != run["cfg"]["targets"] or cfg["duration"] != run["cfg"]["duration"]
-                       or wanted_workers(cfg) != run["workers"])
+            if run["kind"] == "pcap" or cfg["mode"] == "pcap":
+                if settings == old:
+                    return "unchanged"
+                restart = True                   # a replay cannot change on the fly: start it again
+            else:
+                restart = (cfg["targets"] != run["cfg"]["targets"] or cfg["duration"] != run["cfg"]["duration"]
+                           or wanted_workers(cfg) != run["workers"])
             if restart:
-                self.stop("restarting with new targets / workers")
+                self.stop("restarting with the new settings")
                 try:
                     self.start()
                 except (ValueError, RuntimeError, OSError):
@@ -1921,6 +2150,80 @@ class Controller:
                 json.dump(self.settings, f, indent=2)
             os.replace(tmp, self.save_path)
 
+    # ---- files -----------------------------------------------------------------------------
+    def save_upload(self, name, stream, length):
+        """Stream an upload into the upload folder; keep it only if it is a pcap / pcapng."""
+        if length <= 0:
+            raise ValueError("empty upload (send the file as the request body with a Content-Length)")
+        os.makedirs(self.upload_dir, exist_ok=True)
+        base = safe_upload_name(name)
+        stem, ext = os.path.splitext(base)
+        path, n = os.path.join(self.upload_dir, base), 1
+        while os.path.exists(path):
+            path = os.path.join(self.upload_dir, "%s-%d%s" % (stem, n, ext))
+            n += 1
+        left = length
+        try:
+            with open(path, "wb") as f:
+                while left > 0:
+                    chunk = stream.read(min(left, 1 << 20))
+                    if not chunk:
+                        raise ValueError("upload ended early (%d of %d bytes)" % (length - left, length))
+                    f.write(chunk)
+                    left -= len(chunk)
+            if not pcap_magic(path):
+                raise ValueError("not a pcap or pcapng file")
+        except BaseException:
+            if os.path.exists(path):
+                os.unlink(path)
+            raise
+        print("uploaded %s (%d bytes)" % (path, length), flush=True)
+        return file_entry(path)
+
+    def uploads(self):
+        if not os.path.isdir(self.upload_dir):
+            return []
+        out = [file_entry(os.path.join(self.upload_dir, n)) for n in sorted(os.listdir(self.upload_dir))
+               if n.lower().endswith(PCAP_EXTENSIONS) and os.path.isfile(os.path.join(self.upload_dir, n))]
+        return sorted(out, key=lambda e: -e["mtime"])
+
+    def delete_upload(self, name):
+        path = os.path.join(self.upload_dir, os.path.basename(name))
+        if not os.path.isfile(path):
+            raise ValueError("no uploaded file named %s" % name)
+        with self.lock:
+            run = self.run
+            if run and run["kind"] == "pcap" and run["cfg"]["pcap_file"] == path:
+                raise RuntimeError("%s is being replayed: stop first" % name)
+            os.unlink(path)
+            if self.settings.get("pcap_file") == path:
+                self.settings = dict(self.settings, pcap_file="")
+                self._save()
+
+    def browse(self, path):
+        """Folders and pcap files in path (inside the browse root)."""
+        real = os.path.realpath(path or self.browse_root)
+        if real != self.browse_root and not real.startswith(self.browse_root.rstrip("/") + "/"):
+            raise ValueError("outside the browsable folder %s" % self.browse_root)
+        if not os.path.isdir(real):
+            raise ValueError("not a folder: %s" % real)
+        dirs, files = [], []
+        try:
+            names = sorted(os.listdir(real), key=str.lower)
+        except OSError as e:
+            raise ValueError("cannot list %s: %s" % (real, e.strerror))
+        for name in names:
+            full = os.path.join(real, name)
+            try:
+                if os.path.isdir(full):
+                    dirs.append(name)
+                elif name.lower().endswith(PCAP_EXTENSIONS) and os.path.isfile(full):
+                    files.append(file_entry(full))
+            except OSError:
+                continue
+        parent = os.path.dirname(real) if real != self.browse_root else None
+        return {"path": real, "parent": parent, "root": self.browse_root, "dirs": dirs, "files": files}
+
     # ---- stats ---------------------------------------------------------------------------
     def _sample(self, run):
         s = list(run["stats"])
@@ -1952,6 +2255,16 @@ class Controller:
                 run = self.run
                 if not run:
                     continue
+                if run["kind"] == "pcap":
+                    if run["state"] == "replaying" and all(p.poll() is not None for _, p in run["procs"]):
+                        codes = [p.returncode for _, p in run["procs"]]
+                        ok = all(c in (0, -signal.SIGINT, 130) for c in codes)
+                        self.stop("pcap replay finished" if ok else
+                                  "pcap replay ended with errors (exit codes %s) - see the tool log" % codes)
+                    elif (run["state"] == "replaying" and run["cfg"]["duration"]
+                          and time.time() - run["replay_started"] >= run["cfg"]["duration"]):
+                        self.stop("pcap replay stopped after %gs" % run["cfg"]["duration"])
+                    continue
                 self._sample(run)
                 if not any(p.is_alive() for p in run["procs"]):
                     done = run["cfg"]["duration"] and time.time() - run["started"] >= run["cfg"]["duration"] - 1
@@ -1962,13 +2275,30 @@ class Controller:
     def state(self):
         with self.lock:
             run = self.run
+            cfg = settings_to_cfg(self.settings)[0]
             out = {"running": bool(run), "message": self.message, "settings": self.settings,
-                   "description": describe(settings_to_cfg(self.settings)[0])}
+                   "description": describe_pcap(cfg) if cfg["mode"] == "pcap" else describe(cfg)}
+            last_pcap = run if run and run["kind"] == "pcap" else getattr(self, "last_pcap", None)
+            if last_pcap:
+                info = last_pcap["info"] or {}
+                elapsed = time.time() - last_pcap["replay_started"] if last_pcap["replay_started"] else 0
+                per_pass = info.get("per_pass_s") or 0
+                out["pcap"] = {"state": last_pcap["state"] if last_pcap is run else
+                               "failed" if last_pcap["error"] else "finished",
+                               "file": last_pcap["cfg"]["pcap_file"], "info": info, "error": last_pcap["error"],
+                               "elapsed": round(elapsed, 1) if last_pcap is run else None,
+                               "passes_done": int(elapsed // per_pass) if per_pass and last_pcap is run else None,
+                               "expected_gbps": round(info["bytes"] * 8 / per_pass / 1e9, 4)
+                               if per_pass and info.get("bytes") else None,
+                               "tools": [{"target": label, "running": p.poll() is None, "exit": p.returncode}
+                                         for label, p in last_pcap["procs"]],
+                               "log": list(last_pcap["log"])[-40:]}
             if run:
-                last = run["last"] or {}
-                out.update(workers=run["workers"], started=run["started"], uptime=round(time.time() - run["started"], 1),
-                           targets=[target_label(t) for t in run["cfg"]["targets"]], stats=last,
-                           applied=bool(last.get("applied")))
+                out.update(kind=run["kind"], started=run["started"], uptime=round(time.time() - run["started"], 1),
+                           targets=[target_label(t) for t in run["cfg"]["targets"]])
+                if run["kind"] == "generate":
+                    last = run["last"] or {}
+                    out.update(workers=run["workers"], stats=last, applied=bool(last.get("applied")))
             elif self.history:
                 out["stats"] = self.history[-1]
             return out
@@ -1986,10 +2316,11 @@ class Controller:
 def make_api_handler(ctl):
     import json
     from http.server import BaseHTTPRequestHandler
-    from urllib.parse import urlparse, parse_qs
+    from urllib.parse import urlparse, parse_qs, unquote
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "packet-mod"
+        protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *args):      # quiet: one line per change, not per poll
             pass
@@ -2018,11 +2349,13 @@ def make_api_handler(ctl):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def _route(self, method):
             url = urlparse(self.path)
             path = url.path.rstrip("/") or "/"
+            query = parse_qs(url.query)
             try:
                 if method == "GET" and path in ("/", "/index.html"):
                     try:
@@ -2035,8 +2368,7 @@ def make_api_handler(ctl):
                 if method == "GET" and path == "/api/state":
                     return self._send(200, ctl.state())
                 if method == "GET" and path == "/api/stats":
-                    since = float(parse_qs(url.query).get("since", ["0"])[0])
-                    return self._send(200, ctl.stats_since(since))
+                    return self._send(200, ctl.stats_since(float(query.get("since", ["0"])[0])))
                 if method == "GET" and path == "/api/protocols":
                     return self._send(200, [{"name": n, "kind": "l2" if n in L2_ONLY else "ip-tunnel",
                                              "description": PROTOCOL_INFO.get(n, "")}
@@ -2052,9 +2384,17 @@ def make_api_handler(ctl):
                         return self._send(200, dict(ctl.state(), applied_as=how))
                 if method == "POST" and path == "/api/start":
                     body = self._body()
-                    if body:
-                        ctl.update(body)
-                    ctl.start()
+                    with ctl.lock:
+                        before = ctl.settings
+                        try:
+                            if body:
+                                ctl.update(body)
+                            ctl.start()
+                        except Exception:
+                            if not ctl.run:              # a failed start leaves the settings as they were
+                                ctl.settings = before
+                                ctl._save()
+                            raise
                     return self._send(200, ctl.state())
                 if method == "POST" and path == "/api/stop":
                     ctl.stop()
@@ -2064,13 +2404,36 @@ def make_api_handler(ctl):
                     how = ctl.add_layer(body.get("layer", ""), body.get("position", 0))
                     return self._send(200, dict(ctl.state(), applied_as=how))
                 if method == "DELETE" and path.startswith("/api/layers/"):
-                    how = ctl.remove_layer(path.rsplit("/", 1)[1])
+                    how = ctl.remove_layer(unquote(path.rsplit("/", 1)[1]))
                     return self._send(200, dict(ctl.state(), applied_as=how))
+                if path == "/api/files":
+                    if method == "GET":
+                        return self._send(200, {"folder": ctl.upload_dir, "files": ctl.uploads()})
+                    if method == "POST":
+                        name = query.get("name", [""])[0] or self.headers.get("X-File-Name", "")
+                        try:
+                            length = int(self.headers.get("Content-Length") or 0)
+                        except ValueError:
+                            length = 0
+                        entry = ctl.save_upload(name, self.rfile, length)
+                        self._log("uploaded %s" % entry["path"])
+                        if query.get("select", ["0"])[0] in ("1", "true", "yes"):
+                            ctl.update({"pcap_file": entry["path"], "mode": "pcap"})
+                        return self._send(200, entry)
+                if method == "DELETE" and path.startswith("/api/files/"):
+                    ctl.delete_upload(unquote(path.split("/api/files/", 1)[1]))
+                    return self._send(200, {"folder": ctl.upload_dir, "files": ctl.uploads()})
+                if method == "GET" and path == "/api/browse":
+                    return self._send(200, ctl.browse(query.get("path", [""])[0]))
+                if method == "GET" and path == "/api/pcapinfo":
+                    return self._send(200, pcap_info(os.path.abspath(query.get("path", [""])[0])))
                 return self._send(404, {"error": "no such endpoint: %s %s" % (method, path), "endpoints": API_ENDPOINTS})
             except RuntimeError as e:
                 return self._send(409, {"error": str(e)})
             except (ValueError, TypeError, KeyError) as e:
                 return self._send(400, {"error": str(e)})
+            except OSError as e:
+                return self._send(500, {"error": str(e)})
 
         def _log(self, text):
             print("api %s: %s" % (self.client_address[0], text), flush=True)
@@ -2095,36 +2458,49 @@ def make_api_handler(ctl):
 
 API_ENDPOINTS = [
     "GET    /                 web UI",
-    "GET    /api/state        running?, settings, live stats",
-    "GET    /api/stats?since=T  1 s stats samples newer than unix time T (last 10 min)",
+    "GET    /api/state        running?, settings, live stats / pcap replay progress",
+    "GET    /api/stats?since=T  1 s stats samples newer than unix time T (last 10 min, generator only)",
     "GET    /api/config       current settings",
     "PUT    /api/config       replace the settings (applied live when running)",
     "PATCH  /api/config       change some settings, e.g. {\"rate\": \"2G\", \"fragment_percent\": 5}",
-    "POST   /api/start        start sending (optional body: settings to change first)",
-    "POST   /api/stop         stop sending",
+    "POST   /api/start        start (optional body: settings to change first)",
+    "POST   /api/stop         stop",
     "POST   /api/layers       add a layer: {\"layer\": \"vlan\", \"position\": 0}  (0 = outermost)",
     "DELETE /api/layers/X     remove a layer by position or name",
     "GET    /api/protocols    available layers",
     "GET    /api/targets      interfaces and Napatech ports",
+    "GET    /api/files        uploaded pcaps",
+    "POST   /api/files?name=F[&select=1]  upload a pcap / pcapng (raw request body)",
+    "DELETE /api/files/F      delete an uploaded pcap",
+    "GET    /api/browse?path=D  folders and pcap files on the server",
+    "GET    /api/pcapinfo?path=F  packets, duration and average rate of a pcap",
 ]
 
 
 def serve_main(args):
-    """args = [listen=HOST:PORT] [config=FILE.json] [start]"""
+    """args = [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]"""
     import json
     from http.server import ThreadingHTTPServer
-    listen, config_path, autostart = SERVE_LISTEN, None, False
+    listen, config_path, autostart, upload_dir, browse_root = SERVE_LISTEN, None, False, UPLOAD_DIR, "/"
     for opt in args:
         word, _, val = opt.partition("=")
         if word == "listen" and val:
             listen = val if ":" in val else "0.0.0.0:" + val
         elif word == "config" and val:
             config_path = val
+        elif word == "uploads" and val:
+            upload_dir = val
+        elif word == "browse" and val:
+            browse_root = val
         elif opt == "start":
             autostart = True
         else:
-            print("usage: packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]", file=sys.stderr)
+            print("usage: packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]",
+                  file=sys.stderr)
             return 2
+    if not os.path.isdir(browse_root):
+        print("browse=%s is not a folder" % browse_root, file=sys.stderr)
+        return 2
     settings = {}
     if config_path and os.path.exists(config_path):
         try:
@@ -2134,7 +2510,7 @@ def serve_main(args):
             print("cannot read %s: %s" % (config_path, e), file=sys.stderr)
             return 2
     try:
-        ctl = Controller(settings, config_path)
+        ctl = Controller(settings, config_path, upload_dir, browse_root)
     except ValueError as e:
         print("bad settings in %s: %s" % (config_path, e), file=sys.stderr)
         return 2
@@ -2147,6 +2523,7 @@ def serve_main(args):
     server.daemon_threads = True
     print("packet-mod API + web UI on http://%s:%s/  (no authentication - trusted lab networks only)" % (
         host or "0.0.0.0", port), flush=True)
+    print("uploads go to %s; the file browser shows %s" % (ctl.upload_dir, ctl.browse_root), flush=True)
     if config_path:
         print("settings are saved to %s" % config_path, flush=True)
     if autostart:

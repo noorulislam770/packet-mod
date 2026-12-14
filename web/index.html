@@ -78,6 +78,35 @@
   #toast.ok { display: block; background: var(--ok-soft); color: var(--ok); }
   #toast.err { display: block; background: var(--warn-soft); color: var(--warn); }
   .muted { color: var(--muted); font-size: 12px; }
+  .modebar { grid-column: span 12; display: flex; gap: 14px; align-items: center; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--card); }
+  .seg button { font: inherit; font-weight: 600; border: 0; background: none; color: var(--muted); padding: 8px 16px; cursor: pointer; }
+  .seg button.on { background: var(--accent); color: #fff; }
+  body.mode-pcap .gen-only, body.mode-generate .pcap-only { display: none !important; }
+  .pcapcard { grid-column: span 9; }
+  @media (max-width: 1000px) { .pcapcard { grid-column: span 12; } }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+  .tabs button { font: inherit; border: 0; background: none; padding: 7px 12px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); cursor: pointer; }
+  .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  progress { width: 100%; height: 8px; margin-top: 10px; accent-color: var(--accent); }
+  .flist { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .flist li { display: flex; gap: 10px; align-items: center; padding: 7px 10px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .flist li:last-child { border-bottom: 0; }
+  .flist li:hover { background: var(--accent-soft); }
+  .flist li.sel { background: var(--accent-soft); font-weight: 600; }
+  .flist .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .flist .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .crumbs { font-size: 13px; margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 2px; align-items: center; }
+  .crumbs a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  .crumbs a:hover { text-decoration: underline; }
+  .selected { padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); margin-bottom: 14px; }
+  .selected .path { font-weight: 650; word-break: break-all; }
+  .speedgrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 1000px) { .speedgrid { grid-template-columns: repeat(2, 1fr); } }
+  .logcard { grid-column: span 12; }
+  pre.log { margin: 0; max-height: 260px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
 </style>
 </head>
 <body>
@@ -89,7 +118,21 @@
 </header>
 
 <main>
-  <section class="kpis">
+  <div class="modebar">
+    <span class="seg"><button id="modeGen">Generate traffic</button><button id="modePcap">Replay a pcap</button></span>
+    <span class="muted" id="modeHint"></span>
+  </div>
+
+  <section class="kpis pcap-only">
+    <div class="kpi"><div class="label">Replay</div><div class="value" id="p-state">–</div><div class="sub" id="p-tools">–</div></div>
+    <div class="kpi"><div class="label">Expected rate</div><div class="value" id="p-rate">–</div><div class="sub">paced by the replay tools</div></div>
+    <div class="kpi"><div class="label">One pass</div><div class="value" id="p-pass">–</div><div class="sub" id="p-frames">–</div></div>
+    <div class="kpi"><div class="label">Passes</div><div class="value" id="p-passes">–</div><div class="sub" id="p-loop">–</div></div>
+    <div class="kpi"><div class="label">Elapsed</div><div class="value" id="p-elapsed">–</div><div class="sub" id="p-since">–</div></div>
+    <div class="kpi"><div class="label">File</div><div class="value" id="p-size" style="font-size:16px;word-break:break-all">–</div><div class="sub" id="p-file">–</div></div>
+  </section>
+
+  <section class="kpis gen-only">
     <div class="kpi"><div class="label">Throughput</div><div class="value" id="k-gbps">–</div><div class="sub" id="k-target">target –</div></div>
     <div class="kpi"><div class="label">Frames / s</div><div class="value" id="k-fps">–</div><div class="sub" id="k-gps">– groups/s</div></div>
     <div class="kpi"><div class="label">Fragmented</div><div class="value" id="k-frag">–</div><div class="sub" id="k-fragt">target –</div></div>
@@ -98,13 +141,13 @@
     <div class="kpi"><div class="label">Uptime</div><div class="value" id="k-uptime">–</div><div class="sub" id="k-workers">–</div></div>
   </section>
 
-  <section class="card chart">
+  <section class="card chart gen-only">
     <h2>Throughput, last 10 minutes</h2>
     <canvas id="chart"></canvas>
     <div class="legend"><span><i style="background:var(--accent)"></i>sent (Gbit/s)</span><span><i style="background:var(--chart-target)"></i>target</span></div>
   </section>
 
-  <section class="card stack">
+  <section class="card stack gen-only">
     <h2>Layer stack <span class="muted" style="text-transform:none;letter-spacing:0">(outermost first)</span></h2>
     <div class="wire">on the wire: Ethernet</div>
     <ol class="layers" id="layers"></ol>
@@ -117,7 +160,7 @@
     <p class="muted" id="fragNote"></p>
   </section>
 
-  <section class="card traffic">
+  <section class="card traffic gen-only">
     <h2>Traffic</h2>
     <label class="field">Rate
       <span class="inline"><input type="number" id="rate" min="0" step="any"><select id="rateUnit"><option>K</option><option selected>M</option><option>G</option></select></span>
@@ -131,11 +174,44 @@
     <label class="field">Stop after seconds (0 = run until stopped)<input type="number" id="duration" min="0"></label>
   </section>
 
+  <section class="card pcapcard pcap-only">
+    <h2>Pcap to replay</h2>
+    <div class="selected" id="selBox"><div class="muted">No file selected: upload one, or pick one from the server.</div></div>
+    <div class="tabs"><button id="tabUpload" class="on">Upload</button><button id="tabUploaded">Uploaded files</button><button id="tabBrowse">Browse server</button></div>
+    <div id="paneUpload">
+      <label class="drop" id="drop"><input type="file" id="fileInput" accept=".pcap,.pcapng,.cap,.dmp" hidden>
+        Drop a .pcap / .pcapng here, or click to choose a file<br><span class="muted" id="uploadDir"></span></label>
+      <progress id="upProgress" max="1" value="0" hidden></progress>
+      <div class="muted" id="upText"></div>
+    </div>
+    <div id="paneUploaded" hidden><ul class="flist" id="uploadedList"></ul></div>
+    <div id="paneBrowse" hidden><div class="crumbs" id="crumbs"></div><ul class="flist" id="browseList"></ul></div>
+
+    <h2 style="margin-top:18px">Replay speed</h2>
+    <div class="speedgrid">
+      <label class="field">Speed
+        <select id="pSpeedMode"><option value="original">Original timing</option><option value="rate">Bit rate</option>
+          <option value="x">Multiplier (x faster)</option><option value="pps">Packets / s</option><option value="topspeed">Top speed (line rate)</option></select></label>
+      <label class="field" id="pValueBox">Value<span class="inline"><input type="number" id="pValue" min="0" step="any">
+        <select id="pUnit"><option>K</option><option selected>M</option><option>G</option></select></span></label>
+      <label class="field">Passes (0 = until stopped)<input type="number" id="pLoop" min="0"></label>
+      <label class="field">Stop after seconds (0 = no limit)<input type="number" id="pDuration" min="0"></label>
+    </div>
+    <label class="check"><input type="checkbox" id="pWire"> Count wire overhead in the bit rate (FCS + preamble + IFG)</label>
+    <label class="check"><input type="checkbox" id="pNocache"> Don't preload the file (for files larger than RAM)</label>
+    <p class="muted">A speed other than original timing rewrites the timestamps into a temporary copy in /dev/shm first. Napatech targets use ntpcap_replay (hardware pacing), interfaces use tcpreplay. Every target replays the same file at the same time.</p>
+  </section>
+
   <section class="card targets">
     <h2>Targets</h2>
     <ul class="tlist" id="targets"></ul>
     <div class="row" style="flex-wrap:nowrap"><select id="addTarget" style="flex:1;min-width:0;width:100%"></select><button class="btn" id="addTargetBtn">Add</button></div>
     <p class="muted">The first target is the primary; the others receive an identical copy of every frame (mirror). Changing targets restarts the workers.</p>
+  </section>
+
+  <section class="card logcard pcap-only">
+    <h2>Replay tool output</h2>
+    <pre class="log" id="toolLog">nothing yet</pre>
   </section>
 
   <div class="actions">
@@ -179,6 +255,12 @@ function splitRate(r) {
 
 // ---- form <-> settings -------------------------------------------------------------------
 function readForm() {
+  const sm = $("pSpeedMode").value, pv = $("pValue").value || "0";
+  form.pcap_speed = sm === "original" ? "original" : sm === "topspeed" ? "topspeed" : sm === "x" ? "x=" + pv
+                  : sm === "pps" ? "pps=" + pv : pv + $("pUnit").value;
+  form.loop = parseInt($("pLoop").value || "0");
+  form.nocache = $("pNocache").checked;
+  if (form.mode === "pcap") { form.wire = $("pWire").checked; form.duration = parseFloat($("pDuration").value || "0"); return; }
   form.rate = ($("rate").value || "0") + $("rateUnit").value;
   form.wire = $("wire").checked;
   form.fragment_percent = parseFloat($("frag").value || "0");
@@ -193,7 +275,29 @@ function fillForm() {
   $("frag").value = form.fragment_percent; $("fragRange").value = form.fragment_percent;
   $("fragLabel").textContent = fmt(form.fragment_percent, 1) + " %";
   $("mtu").value = form.mtu; $("workers").value = form.workers; $("duration").value = form.duration;
-  renderLayers(); renderTargets();
+  $("pWire").checked = !!form.wire; $("pDuration").value = form.duration;
+  $("pLoop").value = form.loop; $("pNocache").checked = !!form.nocache;
+  const sp = String(form.pcap_speed || "original").toLowerCase();
+  let m = "rate", val = "", unit = "M";
+  if (sp === "original") m = "original";
+  else if (["topspeed", "top", "max", "linerate"].includes(sp)) m = "topspeed";
+  else if (sp.startsWith("x")) { m = "x"; val = sp.replace(/^x=?/, ""); }
+  else if (sp.startsWith("pps=")) { m = "pps"; val = sp.slice(4); }
+  else { [val, unit] = splitRate(sp); }
+  $("pSpeedMode").value = m; $("pValue").value = val; $("pUnit").value = unit;
+  speedUi(); setModeUi(); renderLayers(); renderTargets(); renderSelected();
+}
+function speedUi() {
+  const m = $("pSpeedMode").value;
+  $("pValueBox").style.visibility = m === "original" || m === "topspeed" ? "hidden" : "visible";
+  $("pUnit").style.display = m === "rate" ? "" : "none";
+  $("pWire").parentElement.style.display = m === "rate" ? "" : "none";
+}
+function setModeUi() {
+  document.body.className = "mode-" + (form.mode || "generate");
+  $("modeGen").className = form.mode === "pcap" ? "" : "on"; $("modePcap").className = form.mode === "pcap" ? "on" : "";
+  $("modeHint").textContent = form.mode === "pcap" ? "Replays a capture file on the targets; settings apply on (re)start."
+    : "Random traffic with the layer stack below; most changes apply live while running.";
 }
 function markDirty() {
   readForm();
@@ -278,6 +382,89 @@ async function loadTargets() {
   group("Interfaces", t.interfaces.map((i) => [i.name, `${i.name} (${i.state}${i.speed_mbps ? ", " + (i.speed_mbps >= 1000 ? i.speed_mbps / 1000 + "G" : i.speed_mbps + "M") : ""}, mtu ${i.mtu})`]));
 }
 
+// ---- pcap files ----------------------------------------------------------------------------
+let fileInfoFor = null;
+async function renderSelected() {
+  const box = $("selBox"), path = form.pcap_file;
+  if (!path) { box.innerHTML = '<div class="muted">No file selected: upload one, or pick one from the server.</div>'; fileInfoFor = null; return; }
+  if (fileInfoFor === path) return;
+  fileInfoFor = path;
+  box.innerHTML = '<div class="path"></div><div class="muted">reading…</div>';
+  box.querySelector(".path").textContent = path;
+  try {
+    const i = await api("GET", "/api/pcapinfo?path=" + encodeURIComponent(path));
+    if (fileInfoFor !== path) return;
+    box.querySelector(".muted").textContent = `${i.format}, ${bytes(i.size)}, ${fmt(i.frames)} packets${i.partial ? "+ (partial scan)" : ""}, ` +
+      `${i.duration_s >= 1 ? duration(i.duration_s) : fmt(i.duration_s * 1000, 1) + " ms"} captured` + (i.avg_gbps != null ? `, ${fmt(i.avg_gbps * 1000, 1)} Mbit/s average at original timing` : "");
+  } catch (e) { box.querySelector(".muted").textContent = e.message; box.querySelector(".muted").style.color = "var(--warn)"; }
+}
+function selectFile(path) { form.pcap_file = path; renderSelected(); markDirty(); renderUploaded(); renderBrowse(); }
+function fileRow(f, onDelete) {
+  const li = document.createElement("li");
+  li.className = f.path === form.pcap_file ? "sel" : "";
+  li.innerHTML = '<span>📄</span><span class="fname"></span><span class="meta"></span>' + (onDelete ? '<button class="icon" title="Delete">✕</button>' : "");
+  li.querySelector(".fname").textContent = f.name;
+  li.querySelector(".meta").textContent = `${bytes(f.size)} · ${new Date(f.mtime * 1000).toLocaleString()}`;
+  li.onclick = () => selectFile(f.path);
+  if (onDelete) li.querySelector("button").onclick = (ev) => { ev.stopPropagation(); onDelete(f); };
+  return li;
+}
+let uploaded = { files: [] };
+async function loadUploaded() { uploaded = await api("GET", "/api/files"); $("uploadDir").textContent = "saved on the server in " + uploaded.folder; renderUploaded(); }
+function renderUploaded() {
+  const ul = $("uploadedList"); ul.innerHTML = "";
+  uploaded.files.forEach((f) => ul.appendChild(fileRow(f, async (f) => {
+    if (!confirm(`Delete ${f.name} from the server?`)) return;
+    try { uploaded = await api("DELETE", "/api/files/" + encodeURIComponent(f.name)); renderUploaded(); toast("Deleted " + f.name); }
+    catch (e) { toast(e.message, false); }
+  })));
+  if (!uploaded.files.length) ul.innerHTML = '<li class="muted" style="cursor:default">no uploads yet</li>';
+}
+let browsing = null;
+async function loadBrowse(path) {
+  try { browsing = await api("GET", "/api/browse" + (path ? "?path=" + encodeURIComponent(path) : "")); renderBrowse(); }
+  catch (e) { toast(e.message, false); }
+}
+function renderBrowse() {
+  if (!browsing) return;
+  const c = $("crumbs"); c.innerHTML = "";
+  const root = browsing.root, rel = browsing.path.slice(root.length).split("/").filter(Boolean);
+  const link = (text, path) => { const a = document.createElement("a"); a.textContent = text; a.onclick = () => loadBrowse(path); c.appendChild(a); };
+  link(root, root);
+  let acc = root.replace(/\/$/, "");
+  for (const part of rel) { acc += "/" + part; c.appendChild(document.createTextNode(" / ")); link(part, acc); }
+  const ul = $("browseList"); ul.innerHTML = "";
+  if (browsing.parent) { const li = document.createElement("li"); li.innerHTML = '<span>⬆</span><span class="fname">..</span>'; li.onclick = () => loadBrowse(browsing.parent); ul.appendChild(li); }
+  for (const d of browsing.dirs) {
+    const li = document.createElement("li"); li.innerHTML = '<span>📁</span><span class="fname"></span>';
+    li.querySelector(".fname").textContent = d; li.onclick = () => loadBrowse(browsing.path.replace(/\/$/, "") + "/" + d); ul.appendChild(li);
+  }
+  browsing.files.forEach((f) => ul.appendChild(fileRow(f)));
+  if (!browsing.dirs.length && !browsing.files.length) ul.innerHTML += '<li class="muted" style="cursor:default">no folders or pcap files here</li>';
+}
+function upload(file) {
+  if (!file) return;
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", API + "/api/files?name=" + encodeURIComponent(file.name));
+  $("upProgress").hidden = false; $("upProgress").value = 0; $("upText").textContent = `uploading ${file.name}…`;
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) { $("upProgress").value = e.loaded / e.total; $("upText").textContent = `uploading ${file.name}: ${bytes(e.loaded)} of ${bytes(e.total)}`; } };
+  xhr.onload = async () => {
+    $("upProgress").hidden = true;
+    let data = {}; try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+    if (xhr.status !== 200) { $("upText").textContent = ""; return toast("Upload failed: " + (data.error || xhr.statusText), false); }
+    $("upText").textContent = `uploaded ${data.name} (${bytes(data.size)})`;
+    toast("Uploaded " + data.name + " and selected it.");
+    selectFile(data.path); loadUploaded();
+  };
+  xhr.onerror = () => { $("upProgress").hidden = true; toast("Upload failed: server not reachable", false); };
+  xhr.send(file);
+}
+function showTab(name) {
+  for (const t of ["Upload", "Uploaded", "Browse"]) { $("tab" + t).className = t === name ? "on" : ""; $("pane" + t).hidden = t !== name; }
+  if (name === "Uploaded") loadUploaded();
+  if (name === "Browse" && !browsing) loadBrowse("");
+}
+
 // ---- status + chart ----------------------------------------------------------------------
 function renderState(s) {
   running = s.running;
@@ -298,6 +485,25 @@ function renderState(s) {
   $("k-applied").textContent = running ? (s.applied ? "all workers on the latest settings" : "workers switching to new settings…") : "";
   $("k-uptime").textContent = running ? duration(s.uptime) : "–";
   $("k-workers").textContent = running ? `${s.workers} worker(s) → ${s.targets.join(", ")}` : "";
+  const pc = s.pcap;
+  if (pc && s.settings.mode === "pcap") {
+    const info = pc.info || {};
+    $("p-state").textContent = running ? pc.state : pc.state === "failed" ? "failed" : pc.state === "finished" ? "done" : "–";
+    $("p-tools").textContent = (pc.tools || []).map((t) => `${t.target}: ${t.running ? "running" : "exit " + t.exit}`).join(", ") || (pc.error || "–");
+    $("p-rate").textContent = pc.expected_gbps != null ? fmt(pc.expected_gbps, 3) + " G" : "–";
+    $("p-pass").textContent = info.per_pass_s != null ? duration(info.per_pass_s) : "–";
+    if (info.per_pass_s != null && info.per_pass_s < 1) $("p-pass").textContent = fmt(info.per_pass_s * 1000, 1) + " ms";
+    $("p-frames").textContent = info.frames != null ? `${fmt(info.frames)} frames, ${bytes(info.bytes)}${info.partial ? " (partial scan)" : ""}` : "–";
+    $("p-passes").textContent = pc.passes_done != null ? fmt(pc.passes_done) : "–";
+    $("p-loop").textContent = s.settings.loop ? `of ${s.settings.loop}` : "until stopped";
+    $("p-elapsed").textContent = pc.elapsed != null ? duration(pc.elapsed) : "–";
+    $("p-since").textContent = s.settings.duration ? `stops after ${s.settings.duration}s` : "";
+    $("p-size").textContent = pc.file ? pc.file.split("/").pop() : "–";
+    $("p-file").textContent = pc.file ? pc.file.slice(0, pc.file.lastIndexOf("/") + 1) : "–";
+    const log = $("toolLog"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+    log.textContent = (pc.log || []).join("\n") || "nothing yet";
+    if (atEnd) log.scrollTop = log.scrollHeight;              // follow new lines unless scrolled up
+  } else if (s.settings.mode === "pcap") { $("p-state").textContent = "–"; $("toolLog").textContent = "nothing yet"; }
   if (!dirty && JSON.stringify(s.settings) !== JSON.stringify(server)) {     // changed elsewhere (API, other tab)
     server = s.settings; form = structuredClone(server); fillForm(); markDirty();
   } else server = s.settings;
@@ -344,8 +550,9 @@ async function apply() {
   try {
     const r = await api("PUT", "/api/config", form);
     server = r.settings; form = structuredClone(server); dirty = false; fillForm(); markDirty();
-    toast({ live: "Applied live to the running generator.", restarted: "Applied: workers restarted (targets / worker count changed).",
-            saved: "Saved. They take effect on Start." }[r.applied_as] || "Applied.");
+    toast({ live: "Applied live to the running generator.",
+            restarted: form.mode === "pcap" ? "Applied: the replay restarted with the new settings." : "Applied: workers restarted (targets / worker count changed).",
+            saved: "Saved. They take effect on Start.", unchanged: "Nothing changed." }[r.applied_as] || "Applied.");
   } catch (e) { toast(e.message, false); }
 }
 async function startStop() {
@@ -380,6 +587,19 @@ async function init() {
   $("apply").onclick = apply;
   $("revert").onclick = () => { form = structuredClone(server); fillForm(); markDirty(); };
   $("startstop").onclick = startStop;
+  $("modeGen").onclick = () => { form.mode = "generate"; setModeUi(); markDirty(); };
+  $("modePcap").onclick = () => { form.mode = "pcap"; setModeUi(); markDirty(); renderSelected(); };
+  for (const id of ["pValue", "pUnit", "pLoop", "pDuration", "pWire", "pNocache"]) $(id).addEventListener("input", markDirty);
+  $("pSpeedMode").addEventListener("input", () => { speedUi(); markDirty(); });
+  $("tabUpload").onclick = () => showTab("Upload");
+  $("tabUploaded").onclick = () => showTab("Uploaded");
+  $("tabBrowse").onclick = () => showTab("Browse");
+  $("fileInput").addEventListener("change", (e) => { upload(e.target.files[0]); e.target.value = ""; });
+  const drop = $("drop");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
+  loadUploaded().catch(() => 0);
   window.addEventListener("resize", drawChart);
   setInterval(poll, 1000);
 }
