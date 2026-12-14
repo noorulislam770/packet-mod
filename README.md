@@ -6,7 +6,7 @@ Generate tunnelled and tagged test traffic for network devices: packet brokers, 
 
 | Mode | Command | What it does | Output |
 |------|---------|--------------|--------|
-| **pcap mode** | `packet-mod.py <file.pcap> <protocol> [fragmented]` | Reads an existing capture and wraps **every packet** in a tunnel or tag. It can also fragment the packets. | A new `.pcap` file |
+| **pcap mode** | `packet-mod.py <file.pcap> <protocol> [fragmented[=N%]]` | Reads an existing capture and wraps **every packet** in a tunnel or tag. It can also fragment the packets. | A new `.pcap` file |
 | **replay mode** | `packet-mod.py <iface> <protocol> <speed> [options]` | Builds random traffic of the chosen tunnel or tag and sends it out of a network interface at a fixed rate (for example `4G`). | Live traffic on the wire |
 
 To replay a `.pcap` produced by pcap mode at a chosen speed, use [tcpreplay](https://tcpreplay.appneta.com/); see [Replaying pcaps at different speeds](#replaying-pcaps-at-different-speeds).
@@ -100,14 +100,14 @@ The script looks at its arguments:
 ## Pcap mode: encapsulate a capture
 
 ```text
-python3 packet-mod.py <file.pcap> <PROTOCOL> [fragmented]
+python3 packet-mod.py <file.pcap> <PROTOCOL> [fragmented[=N%]]
 ```
 
 | Argument | Description |
 |----------|-------------|
 | `file.pcap` | Input capture (pcap or pcapng). Must be an **Ethernet** capture (link type 1). |
 | `PROTOCOL` | One of the names in [Supported encapsulations](#supported-encapsulations). |
-| `fragmented` | Optional. Also accepts `fragment` or `frag`. Turns on IPv4 fragmentation, described below. |
+| `fragmented` | Optional. Also accepts `fragment` or `frag`. Turns on IPv4 fragmentation, described below. `fragmented=N` sets the share of fragmented packets to N % (default 40 %). |
 
 ### Examples
 
@@ -125,6 +125,10 @@ python3 packet-mod.py capture.pcap qinq
 # GTP-U with ~40 % of the packets split into two outer-IP fragments
 python3 packet-mod.py capture.pcap gtp fragmented
 # -> capture-out-gtp-fragmented.pcap
+
+# GRE with 5 % of the packets fragmented, like a typical network
+python3 packet-mod.py capture.pcap gre fragmented=5
+# -> capture-out-gre-fragmented5.pcap, "fragmented 258 of 5000 input packets (5.16%, target 5%)"
 
 # Fragment only, with no extra layer (also converts pcapng to pcap)
 python3 packet-mod.py capture.pcapng none fragmented
@@ -173,7 +177,7 @@ NVGRE and VXLAN remove the tags from the inner frame (see above), so they cannot
 
 ### Fragmented mode
 
-With `fragmented`, about **40 %** of packets (`FRAGMENT_PROBABILITY`) are split into **two IPv4 fragments**. The split point is a random multiple of 8 bytes. The first fragment carries at least 32 bytes of payload, so the full L4 and tunnel header stays in fragment 1.
+With `fragmented`, about **40 %** of packets (`FRAGMENT_PROBABILITY`) are split into **two IPv4 fragments**. With `fragmented=N` it is N % instead: `fragmented=5`, `fragmented=2%` and `fragmented=0.5` all work, and the value is always a percentage. The script prints the share it actually got. IPv6, non-IP and already-fragmented packets are never split, so the actual share can be lower than N. The split point is a random multiple of 8 bytes. The first fragment carries at least 32 bytes of payload, so the full L4 and tunnel header stays in fragment 1.
 
 | Protocol type | What is fragmented |
 |---------------|--------------------|
@@ -234,7 +238,8 @@ For hardware-paced replay on a Napatech SmartNIC, see [Napatech mode](#napatech-
 Replay mode does **not** read a pcap. It builds random, valid packets of the chosen tunnel or tag in memory and sends them out of an interface at a target rate, until a duration expires or you press Ctrl-C. Use it to load-test a device at a fixed speed with a constantly changing mix of tunnel values and flows.
 
 ```text
-sudo python3 packet-mod.py <iface> <PROTOCOL> <speed> [fragment] [wire] [duration=S] [mtu=N] [workers=N]
+sudo python3 packet-mod.py <iface> <PROTOCOL> <speed> [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N]
+                           [mirror=TARGET ...]
 ```
 
 | Argument | Description |
@@ -242,11 +247,12 @@ sudo python3 packet-mod.py <iface> <PROTOCOL> <speed> [fragment] [wire] [duratio
 | `iface` | Interface to send on, e.g. `ens1f0`. |
 | `PROTOCOL` | Any name from [Supported encapsulations](#supported-encapsulations). `none` sends plain IPv4. |
 | `speed` | Bits per second with an optional decimal `K`/`M`/`G` suffix: `800M`, `2.5G`, `4G` (= 4,000,000,000 bit/s). A trailing `b`/`bps` is accepted. |
-| `fragment` | Also accepts `fragmented` or `frag`. Every datagram is larger than the MTU and is sent as a group of **2–4 IPv4 fragments** that reassemble into one valid packet. See [Fragmentation in replay mode](#fragmentation-in-replay-mode). |
+| `fragment` | Also accepts `fragmented` or `frag`. Every datagram is larger than the MTU and is sent as a group of **2–4 IPv4 fragments** that reassemble into one valid packet. See [Fragmentation in replay mode](#fragmentation-in-replay-mode). With `fragment=N` (`fragment=5`, `fragment=2%`, `fragment=0.5`), only **N % of the datagrams** are fragmented, picked at random; the rest are whole packets up to the MTU. |
 | `wire` | Count Ethernet wire overhead (FCS 4 + preamble 8 + IFG 12 = 24 B per frame) toward the rate. By default only L2 frame bytes are counted, which matches `tcpreplay --mbps`. |
 | `duration=S` | Stop after `S` seconds. Default: run until Ctrl-C. |
 | `mtu=N` | IP MTU used for packet sizing and fragmentation, 576–16000. Default: 1500. For `ppp`, the 8 bytes of PPPoE + PPP come out of this MTU. |
 | `workers=N` | Number of sender processes. Default: chosen from the speed, about one per 720 Mbit/s, capped at the CPU count. |
+| `mirror=TARGET` | Also send every frame to `TARGET`: another interface, or `nt:PORT` for a Napatech port. Repeat for more targets. See [Mirroring to a second target](#mirroring-to-a-second-target). |
 
 ### Examples
 
@@ -262,6 +268,12 @@ sudo python3 packet-mod.py ens1 vxlan 800M fragment duration=60
 
 # 10 Gbit/s at wire rate with jumbo frames and 8 workers
 sudo python3 packet-mod.py ens1 geneve 10G wire mtu=9000 workers=8
+
+# 1 Gbit/s of GRE with 5 % of the datagrams fragmented
+sudo python3 packet-mod.py ens1 gre 1G fragment=5
+
+# Same traffic on ens1 and, frame for frame, on Napatech port 0
+sudo python3 packet-mod.py ens1 gre 1G fragment=5 mirror=nt:0
 
 # Plain IPv4 traffic with fragmentation, no tunnel
 sudo python3 packet-mod.py ens1 none 1G fragment
@@ -307,6 +319,25 @@ done: 3,413,002 frames, 1,264,075 groups, 5.002 GB in 10.0s = 4.001 Gbit/s (targ
 
 Every non-last fragment carries a multiple of 8 payload bytes, as RFC 791 requires.
 
+With `fragment=N`, each worker keeps two pools of pre-built datagrams, one whole and one fragmented, and draws from the fragmented pool with probability N %. Even a small share like 2 % therefore gets the full variety of fragmented datagrams. The final line reports the share sent, for example `31,315 groups (1,602 fragmented = 5.12%)`.
+
+### Mirroring to a second target
+
+`mirror=TARGET` sends the identical traffic to a second target as well. Use it to compare what came out of a device under test with the raw generated traffic. TARGET is a Linux interface (Intel NIC, veth, dummy, …) or `nt:PORT` for a Napatech port. Repeat the option to mirror to several targets.
+
+- **Live generation** (replay mode, and Napatech mode without `pcap`): every worker writes each frame to all targets in the same order, so all targets get the same frames in the same sequence. When one target's TX queue is full, the worker waits for it. The slowest target therefore sets the pace, and no target skips a frame.
+- **From a pcap** (Napatech pcap replay, and Napatech `pcap`): the same file is replayed on every target at once, with `ntpcap_replay` for Napatech ports and `tcpreplay` for interfaces. Both follow the pcap timestamps. Each tool preloads the file first, so the targets can start a moment apart.
+
+Example: generator on Napatech port 0 feeding the device under test, raw copy on `eno3`, both captured for comparison:
+
+```bash
+sudo tcpdump -i eno3 -w raw.pcap &                       # raw generated traffic
+sudo tcpdump -i <dut-output-iface> -w after-dut.pcap &     # what came through the device
+sudo python3 packet-mod.py napatech gre 0 1G fragment=5 mirror=eno3 duration=30
+```
+
+On a `dummy` interface the frames are dropped after `tcpdump` has seen them, which makes a dummy interface a cheap capture point for the raw copy at modest rates. Frames larger than the mirror interface's MTU (+14) are rejected by that interface and counted as send errors, so give it the same MTU as the primary.
+
 ### Saving live traffic to a pcap
 
 To capture replay-mode output as a file, for example to replay it later with `tcpreplay`, send it through a veth pair and record the other end:
@@ -329,7 +360,7 @@ Keep the rate modest while capturing; `tcpdump` drops packets at multi-gigabit r
 
 ```text
 sudo python3 packet-mod.py napatech <file.pcap> <PORT> [SPEED | x=N | pps=N | topspeed]
-                           [loop=N] [wire] [duration=S] [nocache] [keep]
+                           [loop=N] [wire] [duration=S] [nocache] [keep] [mirror=TARGET ...]
 ```
 
 Sends a pcap (for example one written by pcap mode) out of a Napatech port. The script rewrites the timestamps for the requested speed and hands the file to Napatech's `ntpcap_replay`. The adapter then reproduces the gaps between timestamps in hardware. With `TxTiming = RELATIVE`, the `ntservice.ini` default, the rate stays exact up to line rate, with no Python in the send path.
@@ -347,6 +378,7 @@ Sends a pcap (for example one written by pcap mode) out of a Napatech port. The 
 | `duration=S` | Stop after `S` seconds. |
 | `nocache` | Do not preload the file before sending (`ntpcap_replay -n`), for files larger than RAM. |
 | `keep` | Write the retimed pcap next to the input as `<name>-out-nt-<speed>.pcap` and keep it. By default it is a temporary file in `/dev/shm`, deleted afterwards. |
+| `mirror=TARGET` | Replay the same file on another interface (`tcpreplay`) or Napatech port (`nt:PORT`) at the same time. See [Mirroring to a second target](#mirroring-to-a-second-target). |
 
 ### Examples
 
@@ -379,8 +411,8 @@ Notes:
 ## Napatech mode: live traffic without a pcap
 
 ```text
-sudo python3 packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment] [wire] [duration=S] [mtu=N] [workers=N]
-                                    [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
+sudo python3 packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N]
+                                    [mirror=TARGET ...] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
 ```
 
 This is [replay mode](#replay-mode-live-traffic-at-a-fixed-rate) on a Napatech port instead of a Linux interface. The protocols, random traffic and the `fragment`, `wire`, `duration`, `mtu` and `workers` options are the same. There are two ways to send:
@@ -398,6 +430,9 @@ This is [replay mode](#replay-mode-live-traffic-at-a-fixed-rate) on a Napatech p
 ```bash
 # 1 Gbit/s of GRE on port 0 until Ctrl-C
 sudo python3 packet-mod.py napatech gre 0 1G
+
+# 1 Gbit/s of GRE with 2 % fragmented datagrams, mirrored to the Intel port enp59s0f1
+sudo python3 packet-mod.py napatech gre 0 1G fragment=2 mirror=enp59s0f1
 
 # 4 Gbit/s of fragmented VXLAN on port 1 for 60 s
 sudo python3 packet-mod.py napatech vxlan 1 4G fragment duration=60

@@ -3,13 +3,15 @@
 packet-mod.py - add an extra layer / tunnel to every packet in a pcap.
 
 Usage:
-    python3 packet-mod.py file.pcap PROTOCOL [fragmented]
-    python3 packet-mod.py IFACE PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]
+    python3 packet-mod.py file.pcap PROTOCOL [fragmented[=N%]]
+    python3 packet-mod.py IFACE PROTOCOL SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N]
+                          [mirror=TARGET ...]
         (replay mode, see "Replay mode" below)
     python3 packet-mod.py napatech file.pcap PORT [SPEED | x=N | pps=N | topspeed] [loop=N] [wire]
-                          [duration=S] [nocache] [keep]
-    python3 packet-mod.py napatech PROTOCOL PORT SPEED [fragment] [wire] [duration=S] [mtu=N]
-                          [workers=N] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
+                          [duration=S] [nocache] [keep] [mirror=TARGET ...]
+    python3 packet-mod.py napatech PROTOCOL PORT SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N]
+                          [workers=N] [mirror=TARGET ...] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
+    TARGET is nt:PORT (a Napatech port) or a network interface name.
         (napatech mode, see "Napatech mode" below)
 
 PROTOCOL is one of:
@@ -28,9 +30,9 @@ PROTOCOL is one of:
     gre         GRE with key + sequence number, RFC 2784 / RFC 2890 (Eth / IPv4 / GRE / original IP packet)
     gtp         GTPv1-U G-PDU, 3GPP TS 29.281 (Eth / IPv4 / UDP 2152 / GTP-U / original IP packet)
 
-fragmented (optional third argument):
-    Randomly pick about 40% of the packets (FRAGMENT_PROBABILITY) and split each into
-    two IPv4 fragments.
+fragmented[=N%] (optional third argument):
+    Randomly pick about 40% of the packets (FRAGMENT_PROBABILITY), or N% with
+    fragmented=N (fragmented=5, fragmented=0.5%), and split each into two IPv4 fragments.
       * IP based tunnels (nvgre, gre, l2tp, lisp, geneve, vxlan, gtp): the OUTER IPv4
         packet is fragmented. Fragment 1 = outer IP header + UDP/GRE + tunnel header +
         the start of the inner packet (MF=1). Fragment 2 = outer IP header + the
@@ -68,6 +70,9 @@ Replay mode (no input pcap):
                  bytes like tcpreplay -M; add "wire" to count FCS + preamble + IFG too.
       fragment   every datagram is split into fragments at the MTU, so the sender emits
                  groups of 2-4 fragments that reassemble into one valid packet.
+                 fragment=N (fragment=5, fragment=2%, fragment=0.5) fragments only N% of
+                 the datagrams, picked at random; the rest are whole packets up to the MTU.
+                 The end-of-run line reports the share actually sent.
                    * IP based tunnels: the OUTER IPv4 packet is fragmented (fragment 1 =
                      outer IP + UDP/GRE + tunnel header + start of the inner packet, the
                      rest only outer IP + payload). The inner packet is not touched.
@@ -80,6 +85,11 @@ Replay mode (no input pcap):
       mtu=N      IP MTU used for sizing and fragmenting (default 1500; PPPoE takes 8 bytes
                  off it). Outer IPv4 only.
       workers=N  sender processes (default: picked from SPEED, at most one per cpu).
+      mirror=TARGET  also send every frame, unchanged and in the same order, to TARGET
+                 (another interface, or nt:PORT for a Napatech port); repeat for more targets.
+                 For side-by-side analysis: capture what went through the device under
+                 test and compare it with what the mirror target saw. The workers wait for
+                 a full TX queue on any target, so the slowest target sets the pace.
 
 Napatech mode (replay a pcap on a Napatech SmartNIC port):
     python3 packet-mod.py napatech capture-out-vxlan.pcap 0               # original timing
@@ -103,11 +113,15 @@ Napatech mode (replay a pcap on a Napatech SmartNIC port):
       nocache     do not preload the file on the adapter side (for files larger than RAM)
       keep        keep the retimed pcap next to the input (<name>-out-nt-<speed>.pcap)
                   instead of a temporary file in /dev/shm
+      mirror=TARGET  replay the same file on TARGET at the same time: tcpreplay for an
+                  interface, another ntpcap_replay for nt:PORT. Both follow the pcap
+                  timestamps; each tool preloads the file first, so starts may differ a little.
 
     Random traffic on a Napatech port (no pcap), same generator and options as replay mode:
     python3 packet-mod.py napatech gre 0 1G
     python3 packet-mod.py napatech vxlan 1 4G fragment duration=60
     python3 packet-mod.py napatech gre 0 10G fragment pcap               # pre-built pcap
+    python3 packet-mod.py napatech gre 0 1G fragment=5 mirror=eno3       # 5 % fragmented, + eno3
       default     every worker opens its own libntapi TX stream (NT_NetTxAddPacket) and
                   paces itself in software, like replay mode. (src, dst, IP ID) stays
                   unique for the whole run. At most 16 workers (one TX host buffer each).
@@ -115,8 +129,8 @@ Napatech mode (replay a pcap on a Napatech SmartNIC port):
                   timed for SPEED, and loop it with ntpcap_replay until Ctrl-C /
                   duration=S / loop=N passes. The adapter paces it, so line rate is easy,
                   but each pass repeats the same packets: tuples are unique per pass only.
-                  nocache and keep (pcap kept as ./generated-out-<protocol>-<speed>.pcap)
-                  work as above.
+                  nocache, keep (pcap kept as ./generated-out-<protocol>-<speed>.pcap) and
+                  mirror work as above.
 """
 import errno
 import math
@@ -716,6 +730,41 @@ def group_frames(entry, n):
     return out
 
 
+class TrafficSource:
+    """Random datagrams for the generator modes, with cfg["frag_share"] (0..1) of them fragmented.
+
+    Two pools of pre-built entries, plain and fragmented; every group draws from the
+    fragmented pool with probability frag_share, so even a small share like 2 % gets the
+    full variety of a pool. Entries are slowly replaced so field values keep changing."""
+
+    def __init__(self, cfg):
+        share = cfg["frag_share"]
+        self.share = share
+        self.cfgs = (dict(cfg, fragment=False), dict(cfg, fragment=True))
+        nfrag = 0 if share <= 0 else max(64, int(round(REPLAY_POOL_SIZE * share)))
+        nplain = 0 if share >= 1 else max(64, REPLAY_POOL_SIZE - nfrag)
+        self.pools = ([make_entry(self.cfgs[0]) for _ in range(nplain)],
+                      [make_entry(self.cfgs[1]) for _ in range(nfrag)])
+        self.count = 0
+
+    def next(self):
+        """-> (entry, fragmented)"""
+        frag = 0 < self.share and (self.share >= 1 or random.random() < self.share)
+        pool = self.pools[frag]
+        self.count += 1
+        if not self.count % REPLAY_REFRESH_EVERY:
+            pool[random.randrange(len(pool))] = make_entry(self.cfgs[frag])
+        return pool[random.randrange(len(pool))], frag
+
+
+def parse_share(text):
+    """'5' / '5%' / '0.5' -> 0.05 / 0.05 / 0.005 (always a percentage). Raises ValueError."""
+    value = float(text.rstrip("%"))
+    if not 0 <= value <= 100:
+        raise ValueError("fragment share must be 0..100 %")
+    return value / 100.0
+
+
 def open_raw_socket(iface):
     s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)
     s.bind((iface, 0))
@@ -730,59 +779,94 @@ def open_raw_socket(iface):
     return s
 
 
-def open_sender(cfg, idx):
-    """-> (send(frame), close()). send raises OSError; EAGAIN / ENOBUFS mean 'tx full, try again'."""
-    if cfg.get("nt_port") is not None:
-        return napatech_sender(cfg["nt_port"], "packet-mod-%d-%d" % (os.getpid(), idx))
-    sock = open_raw_socket(cfg["iface"])
-    return sock.send, sock.close
+SEND_RETRY_ERRNOS = (errno.ENOBUFS, errno.EAGAIN, errno.EINTR)
+
+
+def target_label(target):
+    kind, value = target
+    return "napatech port %d" % value if kind == "nt" else value
+
+
+def open_sender(cfg, idx, stop):
+    """Open every target in cfg["targets"] ([("nt", port) | ("if", iface)], primary first).
+    -> (send(frame) -> number of targets that failed, close()). The same frame goes to all
+    targets in order; a full TX queue is waited out per target, so no target skips a frame."""
+    opened = []
+    try:
+        for target in cfg["targets"]:
+            kind, value = target
+            if kind == "nt":
+                s, c = napatech_sender(value, "packet-mod-%d-%d" % (os.getpid(), idx))
+            else:
+                sock = open_raw_socket(value)
+                s, c = sock.send, sock.close
+            opened.append((target_label(target), s, c))
+    except OSError:
+        for _, _, c in opened:
+            c()
+        raise
+    warned = set()
+    sleep = time.sleep
+
+    def send(frame):
+        errs = 0
+        for label, s, _ in opened:
+            while True:
+                try:
+                    s(frame)
+                    break
+                except OSError as e:
+                    if e.errno in SEND_RETRY_ERRNOS and not stop.is_set():
+                        sleep(0.0001)            # tx queue full: wait for the NIC
+                        continue
+                    errs += 1
+                    if label not in warned:
+                        warned.add(label)
+                        print("worker %d: send to %s failed: %s (frame of %d bytes)" % (idx, label, e, len(frame)),
+                              file=sys.stderr)
+                    break
+        return errs
+
+    def close():
+        for _, _, c in opened:
+            c()
+
+    return send, close
+
+
+STATS_SLOTS = 6                                  # per worker: frames, bytes, groups, errors, active us, fragmented groups
 
 
 def replay_worker(idx, nworkers, cfg, stats, stop):
     """Send striped group numbers idx, idx + nworkers, ... paced to this worker's share of the speed."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     random.seed(os.urandom(16))                  # forked workers must not share one random sequence
-    pool = [make_entry(cfg) for _ in range(REPLAY_POOL_SIZE)]
+    source = TrafficSource(cfg)
     try:
-        send, close = open_sender(cfg, idx)
+        send, close = open_sender(cfg, idx, stop)
     except OSError as e:
         print("worker %d: cannot open sender: %s" % (idx, e), file=sys.stderr)
         return
     rate, overhead = cfg["rate"] / nworkers, cfg["overhead"]
     perf = time.perf_counter
-    base = 5 * idx                               # stats slots: frames, bytes, groups, errors, active us
-    n, k = idx, 0
-    frames = nbytes = groups = errs = 0
+    base = STATS_SLOTS * idx
+    n = idx
+    frames = nbytes = groups = errs = fgroups = 0
     bits = 0.0
     t0 = t_begin = perf()
     deadline = t0 + cfg["duration"] if cfg["duration"] else None
     next_pub = t0 + 0.2
-    warned = False
     while True:
-        entry = pool[random.randrange(REPLAY_POOL_SIZE)]
+        entry, frag = source.next()
         fl = group_frames(entry, n)
         for f in fl:
-            while True:
-                try:
-                    send(f)
-                    break
-                except OSError as e:
-                    if e.errno in (errno.ENOBUFS, errno.EAGAIN, errno.EINTR) and not stop.is_set():
-                        time.sleep(0.0001)       # tx queue full: wait for the NIC
-                        continue
-                    errs += 1
-                    if not warned:
-                        warned = True
-                        print("worker %d: send failed: %s (frame of %d bytes)" % (idx, e, len(f)), file=sys.stderr)
-                    break
+            errs += send(f)
         n += nworkers
         groups += 1
+        fgroups += frag
         frames += len(fl)
         nbytes += entry[1]
         bits += (entry[1] + overhead * len(fl)) * 8
-        k += 1
-        if not k % REPLAY_REFRESH_EVERY:
-            pool[random.randrange(REPLAY_POOL_SIZE)] = make_entry(cfg)
 
         due = t0 + bits / rate
         now = perf()
@@ -795,12 +879,12 @@ def replay_worker(idx, nworkers, cfg, stats, stop):
         elif now - due > 0.1:
             t0 += now - due - 0.02               # fell far behind: drop the debt, no catch-up burst
         if now >= next_pub:
-            stats[base:base + 5] = (frames, nbytes, groups, errs, int((now - t_begin) * 1e6))
+            stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((now - t_begin) * 1e6), fgroups)
             next_pub = now + 0.2
             if stop.is_set() or (deadline and now >= deadline):
                 break
     close()
-    stats[base:base + 5] = (frames, nbytes, groups, errs, int((perf() - t_begin) * 1e6))
+    stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((perf() - t_begin) * 1e6), fgroups)
 
 
 def parse_rate(text):
@@ -818,8 +902,9 @@ def parse_rate(text):
 
 
 def parse_generator_args(name, speed, opts, extra=()):
-    """PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N] -> (cfg, leftover options).
-    Options whose word (before '=') is in extra are handed back for the caller. Raises ValueError."""
+    """PROTOCOL SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N] [mirror=TARGET ...]
+    -> (cfg, leftover options). Options whose word (before '=') is in extra are handed back
+    for the caller. mirror targets are returned unchecked in cfg["mirrors"]. Raises ValueError."""
     key = name.lower().replace("-", "").replace("_", "")
     func = PROTOCOLS.get(key)
     if func is None:
@@ -830,33 +915,74 @@ def parse_generator_args(name, speed, opts, extra=()):
         rate = 0
     if rate <= 0:
         raise ValueError("bad speed '%s' (examples: 400M, 4G, 2.5G)" % speed)
-    cfg = {"name": key, "func": func, "fragment": False, "mtu": 1500, "rate": rate, "overhead": 0,
-           "duration": 0.0, "workers": 0}
+    cfg = {"name": key, "func": func, "frag_share": 0.0, "mtu": 1500, "rate": rate, "overhead": 0,
+           "duration": 0.0, "workers": 0, "mirrors": []}
     rest = []
     for opt in opts:
         o = opt.lower()
+        word, _, val = o.partition("=")
         try:
-            if o in FRAGMENT_WORDS:
-                cfg["fragment"] = True
+            if word in FRAGMENT_WORDS:
+                cfg["frag_share"] = parse_share(val) if val else 1.0
             elif o == "wire":
                 cfg["overhead"] = WIRE_OVERHEAD
-            elif o.startswith("duration="):
-                cfg["duration"] = float(o[9:])
-            elif o.startswith("mtu="):
-                cfg["mtu"] = int(o[4:])
-            elif o.startswith("workers="):
-                cfg["workers"] = int(o[8:])
-            elif o.split("=", 1)[0] in extra:
+            elif word == "duration":
+                cfg["duration"] = float(val)
+            elif word == "mtu":
+                cfg["mtu"] = int(val)
+            elif word == "workers":
+                cfg["workers"] = int(val)
+            elif word == "mirror" and val:
+                cfg["mirrors"].append(opt.partition("=")[2])     # interface names keep their case
+            elif word in extra:
                 rest.append(o)
             else:
                 raise ValueError("unknown option '%s'" % opt)
         except ValueError as e:
-            raise ValueError(str(e) if str(e).startswith("unknown") else "bad option value '%s'" % opt)
+            raise ValueError(str(e) if str(e).startswith(("unknown", "fragment")) else "bad option value '%s'" % opt)
     if not 576 <= cfg["mtu"] <= 16000:
         raise ValueError("mtu must be 576..16000")
     if cfg["duration"] < 0 or cfg["workers"] < 0:
         raise ValueError("duration and workers must be >= 0")
+    cfg["fragment"] = cfg["frag_share"] > 0
     return cfg, rest
+
+
+def parse_target(text):
+    """'nt:1' / 'napatech:1' -> ("nt", 1); 'eth1' -> ("if", "eth1"). Raises ValueError if unknown."""
+    kind, sep, port = text.partition(":")
+    if sep and kind.lower() in NAPATECH_WORDS:
+        if not port.isdigit():
+            raise ValueError("bad Napatech target '%s' (example: nt:1)" % text)
+        return "nt", int(port)
+    if not os.path.isdir("/sys/class/net/" + text):
+        raise ValueError("mirror target '%s' is neither nt:PORT nor an interface (interfaces: %s)" %
+                         (text, " ".join(sorted(os.listdir("/sys/class/net")))))
+    return "if", text
+
+
+def check_targets(targets, rate=0):
+    """Check that every target can be opened (raw socket / Napatech TX stream) -> error text or None."""
+    for kind, value in targets:
+        if kind == "nt":
+            err = napatech_probe(value)
+            if err:
+                return "napatech port %d: %s" % (value, err)
+            continue
+        try:
+            open_raw_socket(value).close()
+        except PermissionError:
+            return "raw sockets need root (CAP_NET_RAW)"
+        except OSError as e:
+            return "%s: %s" % (value, e)
+        try:
+            link = int(open("/sys/class/net/%s/speed" % value).read())
+            if 0 < link * 1e6 < rate:
+                print("warning: asked for %.2f Gbit/s but the link speed of %s is %.2f Gbit/s" %
+                      (rate / 1e9, value, link / 1e3), file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+    return None
 
 
 def set_macs(cfg, smac):
@@ -865,13 +991,16 @@ def set_macs(cfg, smac):
 
 
 def describe(cfg):
-    name, frag = cfg["name"], cfg["fragment"]
+    name, share = cfg["name"], cfg["frag_share"]
+    frag = ""
+    if share > 0:
+        frag = " + %s fragmentation%s" % ("outer-IP" if name not in L2_ONLY else "IP",
+                                          "" if share >= 1 else " of %g%% of datagrams" % (share * 100))
     return "%s%s at %.3f Gbit/s (%s), mtu %d" % (
-        name, " + outer-IP fragmentation" if frag and name not in L2_ONLY else (" + IP fragmentation" if frag else ""),
-        cfg["rate"] / 1e9, "wire rate" if cfg["overhead"] else "frame bytes", cfg["mtu"])
+        name, frag, cfg["rate"] / 1e9, "wire rate" if cfg["overhead"] else "frame bytes", cfg["mtu"])
 
 
-def run_replay_workers(cfg, target, max_workers=0):
+def run_replay_workers(cfg, max_workers=0):
     """Fork the senders, print live stats every second, stop on Ctrl-C / duration, print totals."""
     rate, overhead = cfg["rate"], cfg["overhead"]
     ncpu = os.cpu_count() or 1
@@ -880,10 +1009,12 @@ def run_replay_workers(cfg, target, max_workers=0):
         print("note: using %d workers (the most this target allows) instead of %d" % (max_workers, workers),
               file=sys.stderr)
         workers = max_workers
-    print("%s: %s, %d worker(s) on %d cpu(s). Ctrl-C to stop." % (target, describe(cfg), workers, ncpu))
+    labels = [target_label(t) for t in cfg["targets"]]
+    print("%s%s: %s, %d worker(s) on %d cpu(s). Ctrl-C to stop." % (
+        labels[0], "".join(" + mirror " + l for l in labels[1:]), describe(cfg), workers, ncpu))
 
     ctx = mp.get_context("fork")
-    stats = ctx.RawArray("Q", 5 * workers)
+    stats = ctx.RawArray("Q", STATS_SLOTS * workers)
     stop = ctx.Event()
     procs = [ctx.Process(target=replay_worker, args=(i, workers, cfg, stats, stop)) for i in range(workers)]
     for p in procs:
@@ -891,7 +1022,7 @@ def run_replay_workers(cfg, target, max_workers=0):
 
     def totals():
         s = list(stats)
-        return [sum(s[j::5]) for j in range(4)]
+        return [sum(s[j::STATS_SLOTS]) for j in range(STATS_SLOTS)]
 
     t_start = time.monotonic()
     last_t, last = t_start, totals()
@@ -910,14 +1041,15 @@ def run_replay_workers(cfg, target, max_workers=0):
     stop.set()
     for p in procs:
         p.join()
-    frames, nbytes, groups, errs = totals()
+    frames, nbytes, groups, errs, _, fgroups = totals()
     if not frames:
         print("nothing was sent", file=sys.stderr)
         return 1
-    elapsed = max(list(stats)[4::5]) / 1e6 or (time.monotonic() - t_start)   # time spent sending
+    elapsed = max(list(stats)[4::STATS_SLOTS]) / 1e6 or (time.monotonic() - t_start)   # time spent sending
     achieved = (nbytes + overhead * frames) * 8 / elapsed
-    print("done: %s frames, %s groups, %.3f GB in %.1fs = %.3f Gbit/s (target %.3f)%s" % (
-        format(frames, ","), format(groups, ","), nbytes / 1e9, elapsed, achieved / 1e9, rate / 1e9,
+    print("done: %s frames, %s groups (%s fragmented = %.2f%%), %.3f GB in %.1fs = %.3f Gbit/s (target %.3f)%s%s" % (
+        format(frames, ","), format(groups, ","), format(fgroups, ","), 100.0 * fgroups / groups, nbytes / 1e9,
+        elapsed, achieved / 1e9, rate / 1e9, " per target" if len(labels) > 1 else "",
         ", %d send errors" % errs if errs else ""))
     if achieved < 0.97 * rate:
         print("warning: target speed not sustained - use more cpus / workers=N or a lower speed", file=sys.stderr)
@@ -925,7 +1057,7 @@ def run_replay_workers(cfg, target, max_workers=0):
 
 
 def replay_main(args):
-    """args = IFACE PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]"""
+    """args = IFACE PROTOCOL SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N] [mirror=TARGET]"""
     iface = args[0]
     if (not os.path.isdir("/sys/class/net/" + iface)
             and iface.lower().replace("-", "").replace("_", "") in PROTOCOLS):
@@ -935,30 +1067,20 @@ def replay_main(args):
         return 2
     try:
         cfg, _ = parse_generator_args(args[1], args[2], args[3:])
+        if not os.path.isdir("/sys/class/net/" + iface):
+            raise ValueError("'%s' is neither a pcap file nor an interface (interfaces: %s)" %
+                             (iface, " ".join(sorted(os.listdir("/sys/class/net")))))
+        cfg["targets"] = [("if", iface)] + [parse_target(m) for m in cfg["mirrors"]]
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-
-    sysdir = "/sys/class/net/" + iface
-    if not os.path.isdir(sysdir):
-        print("'%s' is neither a pcap file nor an interface (interfaces: %s)" %
-              (iface, " ".join(os.listdir("/sys/class/net"))), file=sys.stderr)
-        return 2
-    try:
-        open_raw_socket(iface).close()
-    except PermissionError:
-        print("raw sockets need root (CAP_NET_RAW)", file=sys.stderr)
+    err = check_targets(cfg["targets"], cfg["rate"])
+    if err:
+        print(err, file=sys.stderr)
         return 1
-    try:
-        link = int(open(sysdir + "/speed").read())
-        if 0 < link * 1e6 < cfg["rate"]:
-            print("warning: asked for %.2f Gbit/s but the link speed of %s is %.2f Gbit/s" %
-                  (cfg["rate"] / 1e9, iface, link / 1e3), file=sys.stderr)
-    except (OSError, ValueError):
-        pass
-    cfg["iface"] = iface
-    set_macs(cfg, bytes.fromhex(open(sysdir + "/address").read().strip().replace(":", "")))
-    return run_replay_workers(cfg, iface)
+    set_macs(cfg, bytes.fromhex(open("/sys/class/net/%s/address" % iface).read().strip().replace(":", "")))
+    return run_replay_workers(cfg, max_workers=NT_MAX_TX_STREAMS if any(
+        k == "nt" for k, _ in cfg["targets"]) else 0)
 
 
 # --------------------------------------------------------------------------
@@ -1157,24 +1279,26 @@ def write_retimed_pcap(src, dst, mode, value, overhead):
     return write_timed_pcap(iter_pcap(src), dst, mode, value, overhead)
 
 
-def generated_records(cfg, size_bytes):
+def generated_records(cfg, size_bytes, counts=None):
     """Random traffic from the replay-mode generator, as pcap records, until size_bytes of frames.
-    Group numbers count up from 0, so every fragment group in the file has its own (src, dst, ID)."""
+    Group numbers count up from 0, so every fragment group in the file has its own (src, dst, ID).
+    counts (a dict), if given, gets "groups" and "fragmented"."""
     random.seed(os.urandom(16))
-    pool = [make_entry(cfg) for _ in range(REPLAY_POOL_SIZE)]
-    n = total = 0
+    source = TrafficSource(cfg)
+    n = total = nfrag = 0
     next_report = time.monotonic() + 2
     while total < size_bytes:
-        entry = pool[random.randrange(REPLAY_POOL_SIZE)]
+        entry, frag = source.next()
         for frame in group_frames(entry, n):
             yield 0, frame, len(frame)
         total += entry[1]
         n += 1
-        if not n % REPLAY_REFRESH_EVERY:
-            pool[random.randrange(REPLAY_POOL_SIZE)] = make_entry(cfg)
-            if time.monotonic() >= next_report:
-                print("  generating: %.0f%%" % (100.0 * total / size_bytes), flush=True)
-                next_report = time.monotonic() + 2
+        nfrag += frag
+        if not n % 1024 and time.monotonic() >= next_report:
+            print("  generating: %.0f%%" % (100.0 * total / size_bytes), flush=True)
+            next_report = time.monotonic() + 2
+    if counts is not None:
+        counts.update(groups=n, fragmented=nfrag)
 
 
 def scratch_pcap(keep, keep_path):
@@ -1188,36 +1312,74 @@ def scratch_pcap(keep, keep_path):
     return path, True
 
 
-def run_ntpcap_replay(tool, path, port, loops, nocache, duration, how):
-    """Run ntpcap_replay on path; stop it after duration seconds (0 = let it finish) or on Ctrl-C."""
+def replay_commands(path, targets, loops, nocache, top):
+    """One replay process per target: ntpcap_replay for Napatech ports, tcpreplay for interfaces.
+    Both follow the pcap timestamps, so every target gets the same traffic at the same rate."""
+    import shutil
+    cmds = []
+    for kind, value in targets:
+        if kind == "nt":
+            tool = napatech_tool()
+            if not tool:
+                raise ValueError("%s not found: install the Napatech 3GD software (looked in $NAPATECH3_PATH/bin, "
+                                 "/opt/napatech3/bin and $PATH)" % NT_REPLAY_TOOL)
+            cmd = [tool, "-f", path, "-p", str(value), "-c", str(loops)] + (["-n"] if nocache else [])
+        else:
+            tool = shutil.which("tcpreplay")
+            if not tool:
+                raise ValueError("tcpreplay not found (needed to mirror to interface %s): apt install tcpreplay" % value)
+            cmd = [tool, "-i", value, "--loop=%d" % loops] + ([] if nocache else ["--preload-pcap"]) + \
+                  (["--topspeed"] if top else []) + [path]
+        cmds.append((target_label((kind, value)), cmd))
+    return cmds
+
+
+def run_pcap_replays(path, targets, loops, nocache, duration, how, top=False):
+    """Replay path on all targets at once; stop after duration seconds (0 = let them finish) or on Ctrl-C."""
     import subprocess
-    cmd = [tool, "-f", path, "-p", str(port), "-c", str(loops)]
-    if nocache:
-        cmd.append("-n")
-    print("napatech port %s: %s, %s%s. Ctrl-C to stop." % (
-        port, how, "looping until stopped" if loops == 0 else "%d pass%s" % (loops, "es" if loops > 1 else ""),
+    try:
+        cmds = replay_commands(path, targets, loops, nocache, top)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 1
+    print("%s: %s, %s%s. Ctrl-C to stop." % (
+        " + ".join(label for label, _ in cmds), how,
+        "looping until stopped" if loops == 0 else "%d pass%s" % (loops, "es" if loops > 1 else ""),
         ", stop after %gs" % duration if duration else ""), flush=True)
-    print("$ " + " ".join(cmd), flush=True)
+    if len(cmds) > 1:
+        print("note: each tool preloads the file first, so the targets can start a moment apart", file=sys.stderr)
+    for _, cmd in cmds:
+        print("$ " + " ".join(cmd), flush=True)
 
     t_start = time.monotonic()
-    proc = subprocess.Popen(cmd)
+    procs = [(label, subprocess.Popen(cmd)) for label, cmd in cmds]
+    deadline = t_start + duration if duration else None
     try:
-        proc.wait(timeout=duration or None)
-    except subprocess.TimeoutExpired:
-        proc.send_signal(signal.SIGINT)          # same as Ctrl-C: the tool stops and cleans up
+        while any(p.poll() is None for _, p in procs):
+            if deadline and time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
     except KeyboardInterrupt:
-        pass                                     # the tool got the SIGINT too (same process group)
-    try:
-        rc = proc.wait(timeout=10)
-    except (subprocess.TimeoutExpired, KeyboardInterrupt):
-        proc.kill()
-        rc = proc.wait()
-    print("done: %s exited with %d after %.1fs" % (NT_REPLAY_TOOL, rc, time.monotonic() - t_start))
-    return 0 if rc in (0, -signal.SIGINT) else 1
+        pass                                     # the tools got the SIGINT too (same process group)
+    for _, p in procs:
+        if p.poll() is None:
+            p.send_signal(signal.SIGINT)         # same as Ctrl-C: the tools stop and print their stats
+    rc = 0
+    for label, p in procs:
+        try:
+            code = p.wait(timeout=10)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            p.kill()
+            code = p.wait()
+        print("done: %s (%s) exited with %d after %.1fs" % (os.path.basename(p.args[0]), label, code,
+                                                             time.monotonic() - t_start))
+        if code not in (0, -signal.SIGINT, 130):
+            rc = 1
+    return rc
 
 
 def napatech_generate_main(name, port, args):
-    """PROTOCOL PORT SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]
+    """PROTOCOL PORT SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N] [mirror=TARGET ...]
                            [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]"""
     if not args:
         print("missing SPEED (examples: 400M, 4G, 2.5G)", file=sys.stderr)
@@ -1225,6 +1387,7 @@ def napatech_generate_main(name, port, args):
     pcap_words = ("pcap", "pcapsize", "loop", "nocache", "keep")
     try:
         cfg, rest = parse_generator_args(name, args[0], args[1:], extra=pcap_words)
+        cfg["targets"] = [("nt", port)] + [parse_target(m) for m in cfg["mirrors"]]
         use_pcap = "pcap" in rest
         size_mb, loops = NT_PCAP_SIZE_MB, 0
         for o in rest:
@@ -1243,34 +1406,31 @@ def napatech_generate_main(name, port, args):
         return 2
     set_macs(cfg, bytes.fromhex(NT_SRC_MAC.replace(":", "")))
 
-    if not use_pcap:                             # default: live generation through libntapi
-        err = napatech_probe(port)
+    if not use_pcap:                             # default: live generation through libntapi (+ mirrors)
+        err = check_targets(cfg["targets"], cfg["rate"])
         if err:
-            print("napatech: %s" % err, file=sys.stderr)
+            print(err, file=sys.stderr)
             return 1
-        cfg["nt_port"] = port
-        return run_replay_workers(cfg, "napatech port %d" % port, max_workers=NT_MAX_TX_STREAMS)
+        return run_replay_workers(cfg, max_workers=NT_MAX_TX_STREAMS)
 
-    tool = napatech_tool()
-    if not tool:
-        print("%s not found: install the Napatech 3GD software (looked in $NAPATECH3_PATH/bin, "
-              "/opt/napatech3/bin and $PATH)" % NT_REPLAY_TOOL, file=sys.stderr)
-        return 1
+    share = cfg["frag_share"]
+    frag_tag = "" if not share else "-fragmented" if share >= 1 else "-fragmented%g" % (share * 100)
     path, temporary = scratch_pcap("keep" in rest, lambda: output_path(
-        os.path.join(os.getcwd(), "generated"), "%s%s-%gM" % (cfg["name"], "-fragmented" if cfg["fragment"] else "",
-                                                               cfg["rate"] / 1e6)))
+        os.path.join(os.getcwd(), "generated"), "%s%s-%gM" % (cfg["name"], frag_tag, cfg["rate"] / 1e6)))
     try:
         print("generating %g MB of %s into %s" % (size_mb, describe(cfg), path), flush=True)
-        frames, nbytes, span, _ = write_timed_pcap(generated_records(cfg, size_mb * 1e6), path, "rate",
+        counts = {}
+        frames, nbytes, span, _ = write_timed_pcap(generated_records(cfg, size_mb * 1e6, counts), path, "rate",
                                                    cfg["rate"], cfg["overhead"])
-        print("%s frames, %.3f MB = %.3f s per pass%s" % (
-            format(frames, ","), nbytes / 1e6, span / 1e9,
+        print("%s frames, %s groups (%s fragmented = %.2f%%), %.3f MB = %.3f s per pass%s" % (
+            format(frames, ","), format(counts["groups"], ","), format(counts["fragmented"], ","),
+            100.0 * counts["fragmented"] / counts["groups"], nbytes / 1e6, span / 1e9,
             "" if temporary else " (kept as %s)" % path), flush=True)
         if loops != 1:
             print("note: every pass repeats the same packets, so (src, dst, IP ID) tuples are only unique "
                   "within one pass", file=sys.stderr)
-        return run_ntpcap_replay(tool, path, port, loops, "nocache" in rest, cfg["duration"],
-                                 "%s from a pre-built pcap" % describe(cfg))
+        return run_pcap_replays(path, cfg["targets"], loops, "nocache" in rest, cfg["duration"],
+                                "%s from a pre-built pcap" % describe(cfg))
     finally:
         if temporary and os.path.exists(path):
             os.unlink(path)
@@ -1278,12 +1438,14 @@ def napatech_generate_main(name, port, args):
 
 def napatech_main(args):
     """args = FILE PORT [SPEED | x=N | pps=N | topspeed] [loop=N] [wire] [duration=S] [nocache] [keep]
+                [mirror=TARGET ...]
            or PROTOCOL PORT SPEED [generator options] (see napatech_generate_main)"""
     if len(args) < 2:
         print("usage: packet-mod.py napatech <file.pcap> <PORT> [SPEED | x=N | pps=N | topspeed] "
-              "[loop=N] [wire] [duration=S] [nocache] [keep]\n"
-              "       packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment] [wire] [duration=S] "
-              "[mtu=N] [workers=N] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]", file=sys.stderr)
+              "[loop=N] [wire] [duration=S] [nocache] [keep] [mirror=TARGET]\n"
+              "       packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment[=N%]] [wire] [duration=S] "
+              "[mtu=N] [workers=N] [mirror=TARGET] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]\n"
+              "TARGET = nt:PORT or a network interface", file=sys.stderr)
         return 2
     path, port = args[0], args[1]
     if not port.isdigit():
@@ -1296,10 +1458,17 @@ def napatech_main(args):
         return 2
 
     mode, value, overhead, loops, duration, nocache, keep = "original", 0.0, 0, 1, 0.0, False, False
+    targets = [("nt", int(port))]
     try:
         for opt in args[2:]:
             o = opt.lower()
-            if o in ("topspeed", "top", "max", "linerate"):
+            if o.startswith("mirror=") and len(o) > 7:
+                try:
+                    targets.append(parse_target(opt[7:]))
+                except ValueError as e:
+                    print(e, file=sys.stderr)
+                    return 2
+            elif o in ("topspeed", "top", "max", "linerate"):
                 mode = "top"
             elif o.startswith(("x=", "multiplier=")):
                 mode, value = "multiply", float(o.split("=", 1)[1])
@@ -1332,16 +1501,16 @@ def napatech_main(args):
     if overhead and mode != "rate":
         print("note: 'wire' only matters together with a bit rate (SPEED)", file=sys.stderr)
 
-    tool = napatech_tool()
-    if not tool:
-        print("%s not found: install the Napatech 3GD software (looked in $NAPATECH3_PATH/bin, "
-              "/opt/napatech3/bin and $PATH)" % NT_REPLAY_TOOL, file=sys.stderr)
+    try:
+        replay_commands(path, targets, loops, nocache, False)     # fail early if a tool is missing
+    except ValueError as e:
+        print(e, file=sys.stderr)
         return 1
     if hasattr(os, "geteuid") and os.geteuid() != 0:
         print("warning: the Napatech driver usually needs root", file=sys.stderr)
 
-    if mode == "original":                       # untouched: the tool reads pcap and pcapng itself
-        return run_ntpcap_replay(tool, path, port, loops, nocache, duration, "original timing")
+    if mode == "original":                       # untouched: the tools read pcap and pcapng themselves
+        return run_pcap_replays(path, targets, loops, nocache, duration, "original timing")
 
     send_path, temporary = scratch_pcap(keep, lambda: output_path(path, "nt-" + {
         "rate": "%gM" % (value / 1e6), "pps": "%gpps" % value, "multiply": "x%g" % value, "top": "topspeed"}[mode]))
@@ -1364,7 +1533,7 @@ def napatech_main(args):
         print("%s: %s frames, %.3f MB%s" % (os.path.basename(path), format(frames, ","), nbytes / 1e6, per_pass))
         if not temporary:
             print("retimed pcap kept as %s" % send_path)
-        return run_ntpcap_replay(tool, send_path, port, loops, nocache, duration, how)
+        return run_pcap_replays(send_path, targets, loops, nocache, duration, how, top=mode == "top")
     finally:
         if temporary and os.path.exists(send_path):
             os.unlink(send_path)
@@ -1379,12 +1548,20 @@ def main():
         sys.exit(napatech_main(args[1:]))            # napatech FILE|PROTOCOL PORT ...: Napatech port
     forgot_iface = (len(args) >= 2 and not os.path.isfile(args[0]) and not os.path.isdir("/sys/class/net/" + args[0])
                     and args[0].lower().replace("-", "").replace("_", "") in PROTOCOLS)
-    if forgot_iface or (len(args) >= 3 and not os.path.isfile(args[0]) and args[2].lower() not in FRAGMENT_WORDS):
+    frag_word = len(args) >= 3 and args[2].lower().partition("=")[0] in FRAGMENT_WORDS
+    if forgot_iface or (len(args) >= 3 and not os.path.isfile(args[0]) and not frag_word):
         sys.exit(replay_main(args))                  # IFACE PROTOCOL SPEED ...: replay mode
-    fragmented = len(args) == 3 and args[2].lower() in ("fragmented", "fragment", "frag")
+    fragmented = len(args) == 3 and frag_word
     if len(args) not in (2, 3) or (len(args) == 3 and not fragmented):
-        sys.exit("usage: python3 packet-mod.py file.pcap PROTOCOL [fragmented]\n"
+        sys.exit("usage: python3 packet-mod.py file.pcap PROTOCOL [fragmented[=N%]]\n"
                  "protocols: " + ", ".join(PROTOCOLS))
+    frag_share = FRAGMENT_PROBABILITY
+    if fragmented and "=" in args[2]:
+        try:
+            frag_share = parse_share(args[2].partition("=")[2])
+        except ValueError as e:
+            sys.exit("bad fragment share '%s': %s" % (args[2], e))
+        fragmented = frag_share > 0
 
     in_path = args[0]
     name = args[1].lower().replace("-", "").replace("_", "")
@@ -1400,24 +1577,31 @@ def main():
 
     ctx = make_context(fragmented)
     frames = []                      # (time in microseconds, frame bytes)
+    nfrag = 0                        # input packets that were actually split
     for pkt in packets:
         raw = raw_bytes(pkt)
         if len(raw) < 14:
             out = [raw]
-        elif fragmented and random.random() < FRAGMENT_PROBABILITY:
+        elif fragmented and random.random() < frag_share:
             if name in L2_ONLY:      # fragment the packet's own IP header, tag each fragment
                 out = [func(pkt, f, ctx) for f in fragment_ipv4(raw)]
             else:                    # encapsulate first, then fragment the outer IP packet
                 out = fragment_ipv4(func(pkt, raw, ctx))
+            nfrag += len(out) > 1    # IPv6 / non-IP / already-fragmented packets stay whole
         else:
             out = [func(pkt, raw, ctx)]
         t_us = int(round(float(pkt.time) * 1e6))
         for i, frame in enumerate(out):
             frames.append((t_us + i, frame))     # fragments follow each other by 1 us
 
-    out_path = output_path(in_path, name + ("-fragmented" if fragmented else ""))
+    tag = "" if not fragmented else "-fragmented" if frag_share == FRAGMENT_PROBABILITY else "-fragmented%g" % (
+        frag_share * 100)
+    out_path = output_path(in_path, name + tag)
     write_pcap(out_path, frames)
     print("wrote %d packets to %s" % (len(frames), out_path))
+    if fragmented:
+        print("fragmented %d of %d input packets (%.2f%%, target %g%%)" % (
+            nfrag, len(packets), 100.0 * nfrag / len(packets), frag_share * 100))
 
 
 if __name__ == "__main__":
