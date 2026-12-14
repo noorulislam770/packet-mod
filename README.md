@@ -27,6 +27,7 @@ To replay a `.pcap` produced by pcap mode at a chosen speed, use [tcpreplay](htt
 - [Napatech mode: live traffic without a pcap](#napatech-mode-live-traffic-without-a-pcap)
 - [Layer stacks](#layer-stacks)
 - [Serve mode: API and web UI](#serve-mode-api-and-web-ui)
+- [Configuration (.env)](#configuration-env)
 - [How it works](#how-it-works)
 - [Verifying the output](#verifying-the-output)
 - [Limitations](#limitations)
@@ -563,6 +564,35 @@ curl -X POST $API/api/start -d '{"pcap_speed": "2G", "loop": 10, "targets": ["nt
 ```
 
 ---
+
+## Configuration (.env)
+
+Values that used to be hard-coded are read from `.env` next to `packet-mod.py`. The file is tracked in git and lists every key with its default and a comment. Edit it to change, for example, the server port without touching the code:
+
+```bash
+# .env
+PMOD_SERVE_PORT=9090
+PMOD_DEFAULT_TARGETS=nt:0,eno3
+```
+
+Every key starts with `PMOD_`. A value is taken from the first of these that sets it:
+
+1. command-line arguments (`listen=`, `uploads=`, `browse=`, `mtu=`, ...)
+2. the real environment, e.g. `PMOD_SERVE_PORT=9000 python3 packet-mod.py serve`
+3. the `.env` file
+4. the default in the code
+
+To use another file, set `PMOD_ENV_FILE=/path/to/lab.env`; packet-mod exits if that file can't be read. The file format is `KEY=VALUE` per line. Comments start with `#`, and `export` prefixes and quotes are allowed. Relative paths are resolved against the script's folder. A bad value, such as a non-numeric port or a malformed MAC, stops packet-mod with an error that names the key.
+
+| Group | Keys |
+| --- | --- |
+| Serve mode | `SERVE_HOST`, `SERVE_PORT`, `SERVE_CONFIG`, `SERVE_AUTOSTART`, `SERVE_HISTORY`, `WEB_DIR`, `UPLOAD_DIR`, `BROWSE_ROOT`, `PCAP_EXTENSIONS`, `PCAP_INFO_SECONDS`, `TOOL_LOG_LINES` |
+| Serve-mode starting settings | `DEFAULT_MODE`, `DEFAULT_LAYERS`, `DEFAULT_RATE`, `DEFAULT_WIRE`, `DEFAULT_FRAGMENT_PERCENT`, `DEFAULT_WORKERS`, `DEFAULT_TARGETS`, `DEFAULT_DURATION`, `DEFAULT_PCAP_FILE`, `DEFAULT_PCAP_SPEED`, `DEFAULT_LOOP`, `DEFAULT_NOCACHE` |
+| Generator | `DEFAULT_MTU`, `DST_MAC`, `SRC_MAC`, `WIRE_OVERHEAD`, `MIN_FRAME`, `FPS_PER_WORKER`, `POOL_*`, `STATS_INTERVAL`, `SEND_RETRY_SLEEP`, `MAX_LAYERS`, `TUNNEL_BUDGET`, `L2_LAYER_BUDGET` |
+| Pcap mode | `FRAGMENT_PERCENT` (default share for `fragmented`), `MIN_FIRST_FRAGMENT`, `QINQ_S_TPID` |
+| Napatech | `NAPATECH_PATH` (the `NAPATECH3_PATH` variable wins if set), `NT_MAX_TX_STREAMS`, `NT_PCAP_SIZE_MB`, `NT_TX_TIMEOUT_MS`, `NT_PROBE_TIMEOUT`, `TMP_DIR` |
+
+`.env` is tracked, so don't put passwords or tokens in it. For per-machine changes, use the environment or a separate `PMOD_ENV_FILE`.
 
 ## How it works
 

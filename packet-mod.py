@@ -174,11 +174,87 @@ import zlib
 
 from scapy.all import rdpcap, Ether, IP, UDP, GRE, Raw
 
+
+# --------------------------------------------------------------------------
+# configuration: .env next to the script (or $PMOD_ENV_FILE), then the environment
+# --------------------------------------------------------------------------
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env_file(path):
+    """Read KEY=VALUE lines into os.environ without overriding variables that are already set,
+    so `PMOD_SERVE_PORT=9000 packet-mod.py serve` beats the file. Supports comments (#),
+    blank lines, an optional 'export ' prefix and single / double quotes."""
+    try:
+        f = open(path)
+    except OSError:
+        return False
+    with f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or not key.replace("_", "").isalnum():
+                sys.exit("%s:%d: expected KEY=VALUE, got: %s" % (path, n, line))
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                value = value[1:-1]
+            elif value.startswith("#"):
+                value = ""                                         # KEY=   # comment: empty value
+            elif " #" in value:
+                value = value.split(" #", 1)[0].rstrip()          # trailing comment on an unquoted value
+            if key not in os.environ:
+                os.environ[key] = value
+                ENV_FROM_FILE.add(key)
+    return True
+
+
+ENV_FROM_FILE = set()                    # keys that came from the file, not the real environment
+ENV_FILE = os.environ.get("PMOD_ENV_FILE") or os.path.join(SCRIPT_DIR, ".env")
+if not load_env_file(ENV_FILE) and os.environ.get("PMOD_ENV_FILE"):
+    sys.exit("PMOD_ENV_FILE=%s cannot be read" % ENV_FILE)
+
+
+def env(name, default, kind=str):
+    """Typed PMOD_<name> setting. kind: str, int, float, bool, "mac", "list", "path" (relative to
+    the script folder). Exits with a clear message on a bad value."""
+    raw = os.environ.get("PMOD_" + name)
+    if raw is None or raw.strip() == "":
+        raw = default if isinstance(default, str) else None
+        if raw is None:
+            return default
+    raw = raw.strip()
+    try:
+        if kind is int:
+            return int(raw, 0)                   # 1024, 0x88A8, ...
+        if kind is float:
+            return float(raw)
+        if kind is bool:
+            if raw.lower() not in ("1", "0", "true", "false", "yes", "no", "on", "off"):
+                raise ValueError("expected true / false")
+            return raw.lower() in ("1", "true", "yes", "on")
+        if kind == "mac":
+            parts = raw.replace("-", ":").split(":")
+            if len(parts) != 6 or not all(len(p) == 2 for p in parts):
+                raise ValueError("expected a MAC address like 02:00:00:00:00:01")
+            bytes.fromhex("".join(parts))
+            return ":".join(parts).lower()
+        if kind == "list":
+            return [x for x in raw.replace(",", " ").split() if x]
+        if kind == "path":
+            return raw if os.path.isabs(raw) else os.path.join(SCRIPT_DIR, raw)
+        return raw
+    except ValueError as e:
+        sys.exit("bad PMOD_%s=%r in %s or the environment: %s" % (name, raw, ENV_FILE, e))
+
 VLAN_TPIDS = (0x8100, 0x88A8, 0x9100)
 S_TAG_TPIDS = (0x88A8, 0x9100)   # outer (service) tag of a QinQ frame: 802.1ad and the legacy 0x9100
-QINQ_S_TPID = 0x88A8           # TPID written for the QinQ S-tag (IEEE 802.1ad)
-FRAGMENT_PROBABILITY = 0.4     # share of packets that get fragmented in "fragmented" mode
-MIN_FIRST_FRAGMENT = 32        # first fragment carries at least this many payload bytes
+QINQ_S_TPID = env("QINQ_S_TPID", 0x88A8, int)                      # TPID written for the QinQ S-tag (IEEE 802.1ad)
+FRAGMENT_PROBABILITY = env("FRAGMENT_PERCENT", 40.0, float) / 100   # share fragmented by a bare "fragmented"
+MIN_FIRST_FRAGMENT = env("MIN_FIRST_FRAGMENT", 32, int)             # first fragment carries at least this many payload bytes
 L2_ONLY = ("vlan", "qinq", "dot1ad", "none", "vntag", "fabricpath", "trill", "ppp", "pppoe")   # no outer IP header
 
 
@@ -575,12 +651,15 @@ PROTOCOLS = {
 # --------------------------------------------------------------------------
 # replay mode: random traffic of one protocol, sent on an interface at a given speed
 # --------------------------------------------------------------------------
-REPLAY_POOL_SIZE = 1024          # pre-built random datagrams per sender process (~1 ms each to build)
-REPLAY_REFRESH_EVERY = 1024      # replace one pool entry every N groups so field values keep changing
-REPLAY_MIN_FRAME = 60            # runt frames are padded to this size (no FCS), like a NIC does
-REPLAY_FPS_PER_WORKER = 90000    # frames/s one Python process is assumed to manage (picks the worker count)
-REPLAY_DST_MAC = "02:00:00:00:00:02"
-WIRE_OVERHEAD = 24               # FCS 4 + preamble 8 + IFG 12, counted with the "wire" option
+REPLAY_POOL_SIZE = env("POOL_SIZE", 1024, int)              # pre-built random datagrams per sender process
+REPLAY_REFRESH_EVERY = env("POOL_REFRESH_EVERY", 1024, int)  # replace one pool entry every N groups
+REPLAY_MIN_FRAME = env("MIN_FRAME", 60, int)                 # runt frames are padded to this size (no FCS)
+REPLAY_FPS_PER_WORKER = env("FPS_PER_WORKER", 90000, int)    # frames/s one worker is assumed to manage
+REPLAY_DST_MAC = env("DST_MAC", "02:00:00:00:00:02", "mac")  # destination MAC of generated traffic
+REPLAY_DEFAULT_MTU = env("DEFAULT_MTU", 1500, int)           # IP MTU when mtu=N is not given
+STATS_INTERVAL = env("STATS_INTERVAL", 0.2, float)           # s between worker stats updates / live-config checks
+SEND_RETRY_SLEEP = env("SEND_RETRY_SLEEP", 0.0001, float)    # s to wait when a TX queue is full
+WIRE_OVERHEAD = env("WIRE_OVERHEAD", 24, int)                # FCS 4 + preamble 8 + IFG 12, for the "wire" option
 FRAGMENT_WORDS = ("fragmented", "fragment", "frag")
 IPV4_HEADER = struct.Struct("!BBHHHBBHII")
 GROUP_MASK = (1 << 48) - 1
@@ -675,9 +754,9 @@ def finish_entry(pieces, fix):
 # Layer stacks: a list of protocols, OUTERMOST FIRST, e.g. ["vlan", "vxlan"] = a VLAN tag on the
 # outer frame of VXLAN traffic. Written "vlan+vxlan" on the command line.
 LAYER_ALIASES = {"dot1ad": "qinq", "pppoe": "ppp", "gtpu": "gtp"}
-MAX_LAYERS = 6
-TUNNEL_BUDGET = 90                 # bytes reserved per IP tunnel when sizing whole datagrams
-L2_LAYER_BUDGET = 30               # bytes reserved per L2 layer inside a tunnel
+MAX_LAYERS = env("MAX_LAYERS", 6, int)
+TUNNEL_BUDGET = env("TUNNEL_BUDGET", 90, int)        # bytes reserved per IP tunnel when sizing whole datagrams
+L2_LAYER_BUDGET = env("L2_LAYER_BUDGET", 30, int)    # bytes reserved per L2 layer inside a tunnel
 
 
 def parse_layers(spec):
@@ -812,9 +891,9 @@ def group_frames(entry, n):
     return out
 
 
-POOL_START = 32                    # entries built up front per pool; the rest are added while sending
-POOL_GROW_EVERY = 8                # consider growing an unfilled pool every N groups ...
-POOL_GROW_BUDGET = 0.1             # ... while growing has used less than this share of the time
+POOL_START = env("POOL_START", 32, int)              # entries built up front per pool; the rest while sending
+POOL_GROW_EVERY = env("POOL_GROW_EVERY", 8, int)     # consider growing an unfilled pool every N groups ...
+POOL_GROW_BUDGET = env("POOL_GROW_BUDGET", 0.1, float)   # ... while growing used less than this share of the time
 
 
 class TrafficSource:
@@ -959,7 +1038,7 @@ def open_sender(cfg, idx, stop):
                     break
                 except OSError as e:
                     if e.errno in SEND_RETRY_ERRNOS and not stop.is_set():
-                        sleep(0.0001)            # tx queue full: wait for the NIC
+                        sleep(SEND_RETRY_SLEEP)  # tx queue full: wait for the NIC
                         continue
                     errs += 1
                     if label not in warned:
@@ -1005,7 +1084,7 @@ def replay_worker(idx, nworkers, cfg, stats, stop, live=None):
     bits = 0.0
     t0 = t_begin = perf()
     deadline = t0 + cfg["duration"] if cfg["duration"] else None
-    next_pub = t0 + 0.2
+    next_pub = t0 + STATS_INTERVAL
     while True:
         entry, frag = source.next()
         fl = group_frames(entry, n)
@@ -1031,7 +1110,7 @@ def replay_worker(idx, nworkers, cfg, stats, stop, live=None):
         if now >= next_pub:
             stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((now - t_begin) * 1e6), fgroups,
                                               applied)
-            next_pub = now + 0.2
+            next_pub = now + STATS_INTERVAL
             if stop.is_set() or (deadline and now >= deadline):
                 break
             got = live.read(applied) if live else None
@@ -1073,7 +1152,7 @@ def parse_generator_args(name, speed, opts, extra=()):
         rate = 0
     if rate <= 0:
         raise ValueError("bad speed '%s' (examples: 400M, 4G, 2.5G)" % speed)
-    cfg = {"layers": layers, "name": stack_label(layers), "frag_share": 0.0, "mtu": 1500, "rate": rate, "overhead": 0,
+    cfg = {"layers": layers, "name": stack_label(layers), "frag_share": 0.0, "mtu": REPLAY_DEFAULT_MTU, "rate": rate, "overhead": 0,
            "duration": 0.0, "workers": 0, "mirrors": []}
     rest = []
     for opt in opts:
@@ -1254,9 +1333,15 @@ NTAPI_VERSION = 2
 NT_STATUS_TIMEOUT = 0x20000000          # "try again later" statuses of NT_NetTxAddPacket
 NT_STATUS_TRYAGAIN = 0x20000001
 NT_NETTX_NUMA_ADAPTER_HB = 0xFFFFFFFF   # TX host buffer from the adapter's NUMA node
-NT_MAX_TX_STREAMS = 16                  # one TX host buffer per worker; ntservice.ini HostBuffersTx default
-NT_SRC_MAC = "02:00:00:00:00:01"        # locally administered source MAC for generated traffic
-NT_PCAP_SIZE_MB = 512                   # default size of the generated pcap in 'pcap' mode
+NT_MAX_TX_STREAMS = env("NT_MAX_TX_STREAMS", 16, int)   # one TX host buffer per worker (ntservice.ini HostBuffersTx)
+NT_SRC_MAC = env("SRC_MAC", "02:00:00:00:00:01", "mac")  # source MAC when the primary target has none (Napatech)
+NT_PCAP_SIZE_MB = env("NT_PCAP_SIZE_MB", 512.0, float)   # default size of the generated pcap in 'pcap' mode
+NT_TX_TIMEOUT_MS = env("NT_TX_TIMEOUT_MS", 100, int)     # NT_NetTxAddPacket wait for TX buffer space
+NT_PROBE_TIMEOUT = env("NT_PROBE_TIMEOUT", 30.0, float)  # s to wait for a test open of a TX stream
+NAPATECH_PATH = (os.environ["NAPATECH3_PATH"]           # Napatech's own variable, if set, beats the .env file
+                 if os.environ.get("NAPATECH3_PATH") and "PMOD_NAPATECH_PATH" in ENV_FROM_FILE
+                 else env("NAPATECH_PATH", os.environ.get("NAPATECH3_PATH") or "/opt/napatech3"))
+TMP_DIR = env("TMP_DIR", "/dev/shm")                     # retimed / generated pcaps (RAM disk if present)
 PCAP_MAGICS = {                                  # magic -> (struct byte order, ticks per second)
     b"\xd4\xc3\xb2\xa1": ("<", 1000000), b"\xa1\xb2\xc3\xd4": (">", 1000000),
     b"\x4d\x3c\xb2\xa1": ("<", 1000000000), b"\xa1\xb2\x3c\x4d": (">", 1000000000),
@@ -1266,7 +1351,7 @@ PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
 
 def napatech_file(*parts):
     """First existing $NAPATECH3_PATH/<parts> or /opt/napatech3/<parts>, else None."""
-    for d in (os.environ.get("NAPATECH3_PATH", ""), "/opt/napatech3"):
+    for d in (NAPATECH_PATH, "/opt/napatech3"):
         if d and os.path.exists(os.path.join(d, *parts)):
             return os.path.join(d, *parts)
     return None
@@ -1325,7 +1410,7 @@ def napatech_sender(port, name):
     def send(frame):
         frag.data = frame
         frag.size = len(frame)
-        status = add(h, port, frag_ptr, 1, 100)          # wait at most 100 ms for buffer space
+        status = add(h, port, frag_ptr, 1, NT_TX_TIMEOUT_MS)   # wait a little for buffer space
         if status:
             if status in (NT_STATUS_TIMEOUT, NT_STATUS_TRYAGAIN):
                 raise OSError(errno.EAGAIN, "TX host buffer full")
@@ -1353,7 +1438,7 @@ def napatech_probe(port):
 
     p = ctx.Process(target=probe)
     p.start()
-    p.join(30)
+    p.join(NT_PROBE_TIMEOUT)
     if p.is_alive():
         p.kill()
         return "timed out opening the Napatech TX stream"
@@ -1470,7 +1555,7 @@ def scratch_pcap(keep, keep_path):
     if keep:
         return keep_path(), False
     fd, path = tempfile.mkstemp(prefix="packet-mod-nt-", suffix=".pcap",
-                                dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+                                dir=TMP_DIR if os.path.isdir(TMP_DIR) else None)
     os.close(fd)
     return path, True
 
@@ -1715,17 +1800,24 @@ def napatech_main(args):
 # The API runs in threads of this process; the senders are separate processes (generator
 # workers, or ntpcap_replay / tcpreplay), so serving requests never slows the packet path.
 # --------------------------------------------------------------------------
-SERVE_LISTEN = "0.0.0.0:8080"
-SERVE_HISTORY = 600                       # seconds of 1 s stats samples kept for the UI chart
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-WEB_DIR = os.path.join(SCRIPT_DIR, "web")
-UPLOAD_DIR = os.path.join(SCRIPT_DIR, "uploads")
-PCAP_EXTENSIONS = (".pcap", ".pcapng", ".cap", ".dmp")
-PCAP_INFO_SECONDS = 3.0                   # time limit for scanning a file for /api/pcapinfo
-TOOL_LOG_LINES = 200
-DEFAULT_SETTINGS = {"mode": "generate", "layers": ["gre"], "rate": "100M", "wire": False, "fragment_percent": 0,
-                    "mtu": 1500, "workers": 0, "targets": [], "duration": 0,
-                    "pcap_file": "", "pcap_speed": "original", "loop": 1, "nocache": False}
+SERVE_LISTEN = "%s:%d" % (env("SERVE_HOST", "0.0.0.0"), env("SERVE_PORT", 8080, int))
+SERVE_CONFIG = env("SERVE_CONFIG", "", "path") if os.environ.get("PMOD_SERVE_CONFIG", "").strip() else None
+SERVE_AUTOSTART = env("SERVE_AUTOSTART", False, bool)
+SERVE_HISTORY = env("SERVE_HISTORY", 600, int)            # seconds of 1 s stats samples kept for the UI chart
+WEB_DIR = env("WEB_DIR", "web", "path")
+UPLOAD_DIR = env("UPLOAD_DIR", "uploads", "path")
+BROWSE_ROOT = env("BROWSE_ROOT", "/", "path")             # the file browser shows folders below this only
+PCAP_EXTENSIONS = tuple(e.lower() if e.startswith(".") else "." + e.lower()
+                        for e in env("PCAP_EXTENSIONS", ".pcap,.pcapng,.cap,.dmp", "list"))
+PCAP_INFO_SECONDS = env("PCAP_INFO_SECONDS", 3.0, float)  # time limit for scanning a file for /api/pcapinfo
+TOOL_LOG_LINES = env("TOOL_LOG_LINES", 200, int)          # replay-tool output lines kept for the UI
+DEFAULT_SETTINGS = {"mode": env("DEFAULT_MODE", "generate"), "layers": env("DEFAULT_LAYERS", "gre"),
+                    "rate": env("DEFAULT_RATE", "100M"), "wire": env("DEFAULT_WIRE", False, bool),
+                    "fragment_percent": env("DEFAULT_FRAGMENT_PERCENT", 0.0, float), "mtu": REPLAY_DEFAULT_MTU,
+                    "workers": env("DEFAULT_WORKERS", 0, int), "targets": env("DEFAULT_TARGETS", "", "list"),
+                    "duration": env("DEFAULT_DURATION", 0.0, float), "pcap_file": env("DEFAULT_PCAP_FILE", ""),
+                    "pcap_speed": env("DEFAULT_PCAP_SPEED", "original"), "loop": env("DEFAULT_LOOP", 1, int),
+                    "nocache": env("DEFAULT_NOCACHE", False, bool)}
 PROTOCOL_INFO = {
     "vlan": "IEEE 802.1Q tag", "qinq": "IEEE 802.1ad S-tag + C-tag", "vntag": "Cisco VN-Tag (0x8926)",
     "fabricpath": "Cisco FabricPath (0x8903)", "trill": "TRILL, RFC 6325 (0x22F3)",
@@ -1914,7 +2006,7 @@ def safe_upload_name(name):
 class Controller:
     """Owns the settings and what is running; every method is safe to call from API threads."""
 
-    def __init__(self, settings=None, save_path=None, upload_dir=UPLOAD_DIR, browse_root="/"):
+    def __init__(self, settings=None, save_path=None, upload_dir=UPLOAD_DIR, browse_root=BROWSE_ROOT):
         import collections
         import threading
         self.lock = threading.RLock()
@@ -2481,7 +2573,8 @@ def serve_main(args):
     """args = [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]"""
     import json
     from http.server import ThreadingHTTPServer
-    listen, config_path, autostart, upload_dir, browse_root = SERVE_LISTEN, None, False, UPLOAD_DIR, "/"
+    listen, config_path, autostart, upload_dir, browse_root = (SERVE_LISTEN, SERVE_CONFIG, SERVE_AUTOSTART,
+                                                                UPLOAD_DIR, BROWSE_ROOT)
     for opt in args:
         word, _, val = opt.partition("=")
         if word == "listen" and val:
@@ -2512,7 +2605,8 @@ def serve_main(args):
     try:
         ctl = Controller(settings, config_path, upload_dir, browse_root)
     except ValueError as e:
-        print("bad settings in %s: %s" % (config_path, e), file=sys.stderr)
+        print("bad settings in %s: %s" % (config_path or "the PMOD_DEFAULT_* values of %s" % ENV_FILE, e),
+              file=sys.stderr)
         return 2
     host, _, port = listen.rpartition(":")
     try:
