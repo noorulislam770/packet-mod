@@ -21,6 +21,8 @@ To replay a `.pcap` produced by pcap mode at a chosen speed, use [tcpreplay](htt
 - [Pcap mode: encapsulate a capture](#pcap-mode-encapsulate-a-capture)
 - [Replaying pcaps at different speeds](#replaying-pcaps-at-different-speeds)
 - [Replay mode: live traffic at a fixed rate](#replay-mode-live-traffic-at-a-fixed-rate)
+- [Napatech mode: replay a pcap on a Napatech SmartNIC](#napatech-mode-replay-a-pcap-on-a-napatech-smartnic)
+- [Napatech mode: live traffic without a pcap](#napatech-mode-live-traffic-without-a-pcap)
 - [How it works](#how-it-works)
 - [Verifying the output](#verifying-the-output)
 - [Limitations](#limitations)
@@ -62,6 +64,7 @@ Names are case-insensitive, and `-` / `_` are ignored, so `VN-Tag`, `fabric_path
 - **Python 3.9 or newer.**
 - **[Scapy](https://scapy.net/)**, tested with 2.7.0. Both modes need it.
 - **root or `CAP_NET_RAW`** for replay mode and for `tcpreplay`.
+- Optional, for Napatech mode: the Napatech 3GD software (driver + `ntservice` running, `ntpcap_replay` and `libntapi.so` under `/opt/napatech3`, or set `NAPATECH3_PATH`).
 - Optional: `tcpreplay` to replay pcaps, and `tshark`, Wireshark or `tcpdump` to inspect the output.
 
 ## Installation
@@ -88,6 +91,7 @@ sudo venv/bin/python packet-mod.py ens1 vxlan 1G
 
 The script looks at its arguments:
 
+- **Napatech mode** if the first argument is `napatech` (or `nt`) and no file of that name exists. The second argument is either a pcap file (replay it) or a protocol (generate traffic).
 - **Replay mode** if there are at least three arguments, the first one is **not an existing file**, and the third one is not `fragmented` / `fragment` / `frag`. The first argument must then be a network interface listed in `/sys/class/net`.
 - **Pcap mode** otherwise.
 
@@ -221,6 +225,8 @@ sudo tcpreplay -i $IF --mbps=1000 --loop=0 --preload-pcap $PCAP
 
 > Because pcap mode fixes the tunnel values once per run, looping one file replays the same tunnel. For more variety, generate several files (run the script a few times) and pass them all to `tcpreplay`, or use replay mode.
 
+For hardware-paced replay on a Napatech SmartNIC, see [Napatech mode](#napatech-mode-replay-a-pcap-on-a-napatech-smartnic).
+
 ---
 
 ## Replay mode: live traffic at a fixed rate
@@ -319,6 +325,99 @@ Keep the rate modest while capturing; `tcpdump` drops packets at multi-gigabit r
 
 ---
 
+## Napatech mode: replay a pcap on a Napatech SmartNIC
+
+```text
+sudo python3 packet-mod.py napatech <file.pcap> <PORT> [SPEED | x=N | pps=N | topspeed]
+                           [loop=N] [wire] [duration=S] [nocache] [keep]
+```
+
+Sends a pcap (for example one written by pcap mode) out of a Napatech port. The script rewrites the timestamps for the requested speed and hands the file to Napatech's `ntpcap_replay`. The adapter then reproduces the gaps between timestamps in hardware. With `TxTiming = RELATIVE`, the `ntservice.ini` default, the rate stays exact up to line rate, with no Python in the send path.
+
+| Option | Meaning |
+| --- | --- |
+| `PORT` | Napatech port number. `ntpcap_replay -l` lists the TX-capable ports. |
+| *(no speed)* | Original pcap timing. The file is passed through unchanged (pcapng works too). |
+| `SPEED` | Bit rate with `K` / `M` / `G` suffix, counted on frame bytes like replay mode and `tcpreplay --mbps`. |
+| `wire` | With `SPEED`: also count FCS + preamble + IFG (24 bytes per frame). `10G wire` = 10G line rate. |
+| `x=N` | Original timing `N` times faster (`x=0.5` = half speed). |
+| `pps=N` | Fixed packet rate. |
+| `topspeed` | Back-to-back at the port's line rate. |
+| `loop=N` | Passes over the file. Default 1; `0` = until Ctrl-C. |
+| `duration=S` | Stop after `S` seconds. |
+| `nocache` | Do not preload the file before sending (`ntpcap_replay -n`), for files larger than RAM. |
+| `keep` | Write the retimed pcap next to the input as `<name>-out-nt-<speed>.pcap` and keep it. By default it is a temporary file in `/dev/shm`, deleted afterwards. |
+
+### Examples
+
+```bash
+# Original timing, once, on port 0
+sudo python3 packet-mod.py napatech capture-out-vxlan.pcap 0
+
+# 4 Gbit/s until Ctrl-C
+sudo python3 packet-mod.py napatech capture-out-vxlan.pcap 0 4G loop=0
+
+# Full 10G line rate for 60 s
+sudo python3 packet-mod.py napatech capture-out-gre-fragmented.pcap 1 topspeed loop=0 duration=60
+
+# 500k packets/s, 10 passes
+sudo python3 packet-mod.py napatech capture-out-gtp.pcap 0 pps=500000 loop=10
+
+# 10x faster than captured, and keep the retimed file to replay again later
+sudo python3 packet-mod.py napatech capture.pcap 0 x=10 keep
+```
+
+Notes:
+
+- With `TxTiming = ABSOLUTE` in `ntservice.ini`, the adapter sends on absolute timestamps instead, and the speed options do not apply in the same way. Keep the default `RELATIVE`.
+- Timestamps are written in nanoseconds and accumulated without rounding drift, so the average rate is exact. The adapter's timing resolution (10 ns ticks with `TimestampFormat = NATIVE_UNIX`) only adds jitter on single gaps.
+- Packets captured with a snaplen shorter than the frame are sent at their captured length, and the script warns about them.
+- Frames above the adapter's `MaxFrameSize` (`ntservice.ini`) are not sent. Use pcap mode's `fragmented` option for oversized tunnel packets.
+
+---
+
+## Napatech mode: live traffic without a pcap
+
+```text
+sudo python3 packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment] [wire] [duration=S] [mtu=N] [workers=N]
+                                    [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
+```
+
+This is [replay mode](#replay-mode-live-traffic-at-a-fixed-rate) on a Napatech port instead of a Linux interface. The protocols, random traffic and the `fragment`, `wire`, `duration`, `mtu` and `workers` options are the same. There are two ways to send:
+
+| | Default: NTAPI library | With `pcap` |
+| --- | --- | --- |
+| How | Every worker opens its own TX stream in `libntapi` (via ctypes) and calls `NT_NetTxAddPacket` per frame. | `pcapsize` MB (default 512) of traffic is generated into a pcap in `/dev/shm`, timed for SPEED, then looped by `ntpcap_replay`. |
+| Pacing | Software, per worker (like replay mode). | Hardware, from the pcap timestamps. |
+| Max rate | Limited by Python: about 90k frames/s per worker, at most 16 workers (one TX host buffer each). | Line rate. |
+| Uniqueness | Every fragment group has a unique (src IP, dst IP, IP ID) for the whole run. | Unique within one pass of the file; each loop repeats the same packets. |
+| Stops | Ctrl-C or `duration=S`. | Ctrl-C, `duration=S` or `loop=N` passes (default 0 = until stopped). |
+
+### Examples
+
+```bash
+# 1 Gbit/s of GRE on port 0 until Ctrl-C
+sudo python3 packet-mod.py napatech gre 0 1G
+
+# 4 Gbit/s of fragmented VXLAN on port 1 for 60 s
+sudo python3 packet-mod.py napatech vxlan 1 4G fragment duration=60
+
+# 10 Gbit/s line rate of fragmented GRE from a 1 GB pre-built pcap
+sudo python3 packet-mod.py napatech gre 0 10G wire fragment pcap pcapsize=1024
+
+# Same, and keep the pcap (./generated-out-gre-fragmented-10000M.pcap) to replay later
+sudo python3 packet-mod.py napatech gre 0 10G wire fragment pcap keep
+sudo python3 packet-mod.py napatech generated-out-gre-fragmented-10000M.pcap 0 loop=0
+```
+
+Notes:
+
+- Generated frames use the source MAC `02:00:00:00:00:01` and destination MAC `02:00:00:00:00:02`. The adapter appends the FCS.
+- In the default mode, the NIC may send in small bursts as host-buffer segments fill. The average rate matches SPEED. Use `pcap` when the gaps between packets must be even.
+- If SPEED is above what the workers manage, the end-of-run summary warns that the target was not sustained. Then use `pcap`.
+
+---
+
 ## How it works
 
 ### Shared protocol builders
@@ -386,6 +485,7 @@ Known false alarms in Wireshark/tshark:
 - Pcap mode does not enforce an MTU. Encapsulation adds 4–58 bytes per packet, so full-size input packets can exceed 1500 bytes. Use `fragmented` mode or an interface with a larger MTU when replaying.
 - In pcap mode with `fragmented`, each selected packet is split into exactly two fragments.
 - Replay mode is Linux-only and needs root or `CAP_NET_RAW`. The maximum rate depends on CPU count and NIC driver, since it is pure Python using `send()` with no kernel-bypass.
+- Napatech mode needs Ethernet pcaps and the Napatech 3GD tools. It sends on one port per run. Live generation through the library is limited by Python (about 90k frames/s per worker, 16 workers); use `pcap` for line rate.
 - Replay mode reuses a pool of 1024 pre-built datagrams per worker that changes slowly. Outer IP addresses and IP IDs are unique per group, but inner flows and tunnel values repeat while an entry stays in the pool.
 
 ---

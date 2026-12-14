@@ -6,6 +6,11 @@ Usage:
     python3 packet-mod.py file.pcap PROTOCOL [fragmented]
     python3 packet-mod.py IFACE PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]
         (replay mode, see "Replay mode" below)
+    python3 packet-mod.py napatech file.pcap PORT [SPEED | x=N | pps=N | topspeed] [loop=N] [wire]
+                          [duration=S] [nocache] [keep]
+    python3 packet-mod.py napatech PROTOCOL PORT SPEED [fragment] [wire] [duration=S] [mtu=N]
+                          [workers=N] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
+        (napatech mode, see "Napatech mode" below)
 
 PROTOCOL is one of:
     vlan        IEEE 802.1Q tag
@@ -75,6 +80,43 @@ Replay mode (no input pcap):
       mtu=N      IP MTU used for sizing and fragmenting (default 1500; PPPoE takes 8 bytes
                  off it). Outer IPv4 only.
       workers=N  sender processes (default: picked from SPEED, at most one per cpu).
+
+Napatech mode (replay a pcap on a Napatech SmartNIC port):
+    python3 packet-mod.py napatech capture-out-vxlan.pcap 0               # original timing
+    python3 packet-mod.py napatech capture-out-vxlan.pcap 0 4G loop=0     # 4 Gbit/s until Ctrl-C
+    python3 packet-mod.py napatech capture-out-gre.pcap 1 topspeed loop=100
+
+    The pcap is rewritten with nanosecond timestamps spaced for the requested speed and
+    handed to Napatech's ntpcap_replay. With TxTiming = RELATIVE (the ntservice.ini
+    default) the adapter reproduces the gaps between timestamps, so the pacing is done
+    in hardware, not by Python. Needs the Napatech 3GD software with ntservice running
+    (ntpcap_replay is looked up in $NAPATECH3_PATH/bin, /opt/napatech3/bin, then $PATH).
+      PORT        Napatech port number (see: ntpcap_replay -l)
+      (no speed)  original pcap timing; the file is passed through unchanged (pcapng too)
+      SPEED       K / M / G bits per second on frame bytes, as in replay mode; "wire" adds
+                  FCS + preamble + IFG (24 bytes per frame)
+      x=N         original timing N times faster (x=0.5 = half speed)
+      pps=N       fixed packet rate
+      topspeed    back-to-back at the port's line rate
+      loop=N      passes over the file (default 1, 0 = until Ctrl-C)
+      duration=S  stop after S seconds
+      nocache     do not preload the file on the adapter side (for files larger than RAM)
+      keep        keep the retimed pcap next to the input (<name>-out-nt-<speed>.pcap)
+                  instead of a temporary file in /dev/shm
+
+    Random traffic on a Napatech port (no pcap), same generator and options as replay mode:
+    python3 packet-mod.py napatech gre 0 1G
+    python3 packet-mod.py napatech vxlan 1 4G fragment duration=60
+    python3 packet-mod.py napatech gre 0 10G fragment pcap               # pre-built pcap
+      default     every worker opens its own libntapi TX stream (NT_NetTxAddPacket) and
+                  paces itself in software, like replay mode. (src, dst, IP ID) stays
+                  unique for the whole run. At most 16 workers (one TX host buffer each).
+      pcap        generate pcapsize=MB (default 512) of traffic into a pcap in /dev/shm,
+                  timed for SPEED, and loop it with ntpcap_replay until Ctrl-C /
+                  duration=S / loop=N passes. The adapter paces it, so line rate is easy,
+                  but each pass repeats the same packets: tuples are unique per pass only.
+                  nocache and keep (pcap kept as ./generated-out-<protocol>-<speed>.pcap)
+                  work as above.
 """
 import errno
 import math
@@ -688,12 +730,24 @@ def open_raw_socket(iface):
     return s
 
 
+def open_sender(cfg, idx):
+    """-> (send(frame), close()). send raises OSError; EAGAIN / ENOBUFS mean 'tx full, try again'."""
+    if cfg.get("nt_port") is not None:
+        return napatech_sender(cfg["nt_port"], "packet-mod-%d-%d" % (os.getpid(), idx))
+    sock = open_raw_socket(cfg["iface"])
+    return sock.send, sock.close
+
+
 def replay_worker(idx, nworkers, cfg, stats, stop):
     """Send striped group numbers idx, idx + nworkers, ... paced to this worker's share of the speed."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     random.seed(os.urandom(16))                  # forked workers must not share one random sequence
     pool = [make_entry(cfg) for _ in range(REPLAY_POOL_SIZE)]
-    send = open_raw_socket(cfg["iface"]).send
+    try:
+        send, close = open_sender(cfg, idx)
+    except OSError as e:
+        print("worker %d: cannot open sender: %s" % (idx, e), file=sys.stderr)
+        return
     rate, overhead = cfg["rate"] / nworkers, cfg["overhead"]
     perf = time.perf_counter
     base = 5 * idx                               # stats slots: frames, bytes, groups, errors, active us
@@ -713,7 +767,7 @@ def replay_worker(idx, nworkers, cfg, stats, stop):
                     send(f)
                     break
                 except OSError as e:
-                    if e.errno in (errno.ENOBUFS, errno.EAGAIN, errno.EINTR):
+                    if e.errno in (errno.ENOBUFS, errno.EAGAIN, errno.EINTR) and not stop.is_set():
                         time.sleep(0.0001)       # tx queue full: wait for the NIC
                         continue
                     errs += 1
@@ -745,6 +799,7 @@ def replay_worker(idx, nworkers, cfg, stats, stop):
             next_pub = now + 0.2
             if stop.is_set() or (deadline and now >= deadline):
                 break
+    close()
     stats[base:base + 5] = (frames, nbytes, groups, errs, int((perf() - t_begin) * 1e6))
 
 
@@ -762,73 +817,70 @@ def parse_rate(text):
     return float(text) * mult
 
 
-def replay_main(args):
-    """args = IFACE PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]"""
-    iface = args[0]
-    name = args[1].lower().replace("-", "").replace("_", "")
-    func = PROTOCOLS.get(name)
+def parse_generator_args(name, speed, opts, extra=()):
+    """PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N] -> (cfg, leftover options).
+    Options whose word (before '=') is in extra are handed back for the caller. Raises ValueError."""
+    key = name.lower().replace("-", "").replace("_", "")
+    func = PROTOCOLS.get(key)
     if func is None:
-        print("unknown protocol '%s' (choose from: %s)" % (args[1], ", ".join(PROTOCOLS)), file=sys.stderr)
-        return 2
+        raise ValueError("unknown protocol '%s' (choose from: %s)" % (name, ", ".join(PROTOCOLS)))
     try:
-        rate = parse_rate(args[2])
-        assert rate > 0
-    except (ValueError, AssertionError):
-        print("bad speed '%s' (examples: 400M, 4G, 2.5G)" % args[2], file=sys.stderr)
-        return 2
-    fragment, overhead, duration, mtu, workers = False, 0, 0.0, 1500, 0
-    try:
-        for opt in args[3:]:
-            opt = opt.lower()
-            if opt in FRAGMENT_WORDS:
-                fragment = True
-            elif opt == "wire":
-                overhead = WIRE_OVERHEAD
-            elif opt.startswith("duration="):
-                duration = float(opt[9:])
-            elif opt.startswith("mtu="):
-                mtu = int(opt[4:])
-            elif opt.startswith("workers="):
-                workers = int(opt[8:])
-            else:
-                print("unknown option '%s'" % opt, file=sys.stderr)
-                return 2
+        rate = parse_rate(speed)
     except ValueError:
-        print("bad option value in: %s" % " ".join(args[3:]), file=sys.stderr)
-        return 2
-    if not 576 <= mtu <= 16000:
-        print("mtu must be 576..16000", file=sys.stderr)
-        return 2
+        rate = 0
+    if rate <= 0:
+        raise ValueError("bad speed '%s' (examples: 400M, 4G, 2.5G)" % speed)
+    cfg = {"name": key, "func": func, "fragment": False, "mtu": 1500, "rate": rate, "overhead": 0,
+           "duration": 0.0, "workers": 0}
+    rest = []
+    for opt in opts:
+        o = opt.lower()
+        try:
+            if o in FRAGMENT_WORDS:
+                cfg["fragment"] = True
+            elif o == "wire":
+                cfg["overhead"] = WIRE_OVERHEAD
+            elif o.startswith("duration="):
+                cfg["duration"] = float(o[9:])
+            elif o.startswith("mtu="):
+                cfg["mtu"] = int(o[4:])
+            elif o.startswith("workers="):
+                cfg["workers"] = int(o[8:])
+            elif o.split("=", 1)[0] in extra:
+                rest.append(o)
+            else:
+                raise ValueError("unknown option '%s'" % opt)
+        except ValueError as e:
+            raise ValueError(str(e) if str(e).startswith("unknown") else "bad option value '%s'" % opt)
+    if not 576 <= cfg["mtu"] <= 16000:
+        raise ValueError("mtu must be 576..16000")
+    if cfg["duration"] < 0 or cfg["workers"] < 0:
+        raise ValueError("duration and workers must be >= 0")
+    return cfg, rest
 
-    sysdir = "/sys/class/net/" + iface
-    if not os.path.isdir(sysdir):
-        print("'%s' is neither a pcap file nor an interface (interfaces: %s)" %
-              (iface, " ".join(os.listdir("/sys/class/net"))), file=sys.stderr)
-        return 2
-    smac = bytes.fromhex(open(sysdir + "/address").read().strip().replace(":", ""))
-    try:
-        open_raw_socket(iface).close()
-    except PermissionError:
-        print("raw sockets need root (CAP_NET_RAW)", file=sys.stderr)
-        return 1
-    try:
-        link = int(open(sysdir + "/speed").read())
-        if 0 < link * 1e6 < rate:
-            print("warning: asked for %.2f Gbit/s but the link speed of %s is %.2f Gbit/s" %
-                  (rate / 1e9, iface, link / 1e3), file=sys.stderr)
-    except (OSError, ValueError):
-        pass
 
+def set_macs(cfg, smac):
+    cfg.update(smac=smac, dmac=bytes.fromhex(REPLAY_DST_MAC.replace(":", "")),
+               mac_src=":".join("%02x" % b for b in smac), mac_dst=REPLAY_DST_MAC)
+
+
+def describe(cfg):
+    name, frag = cfg["name"], cfg["fragment"]
+    return "%s%s at %.3f Gbit/s (%s), mtu %d" % (
+        name, " + outer-IP fragmentation" if frag and name not in L2_ONLY else (" + IP fragmentation" if frag else ""),
+        cfg["rate"] / 1e9, "wire rate" if cfg["overhead"] else "frame bytes", cfg["mtu"])
+
+
+def run_replay_workers(cfg, target, max_workers=0):
+    """Fork the senders, print live stats every second, stop on Ctrl-C / duration, print totals."""
+    rate, overhead = cfg["rate"], cfg["overhead"]
     ncpu = os.cpu_count() or 1
-    if not workers:
-        workers = max(1, min(ncpu, math.ceil(rate / 8000 / REPLAY_FPS_PER_WORKER)))
-    cfg = {"iface": iface, "name": name, "func": func, "fragment": fragment, "mtu": mtu, "rate": rate,
-           "overhead": overhead, "duration": duration, "smac": smac, "dmac": bytes.fromhex(REPLAY_DST_MAC.replace(":", "")),
-           "mac_src": ":".join("%02x" % b for b in smac), "mac_dst": REPLAY_DST_MAC}
-    print("%s: %s%s at %.3f Gbit/s (%s), mtu %d, %d worker(s) on %d cpu(s). Ctrl-C to stop." % (
-        iface, name, " + outer-IP fragmentation" if fragment and name not in L2_ONLY else
-        (" + IP fragmentation" if fragment else ""), rate / 1e9, "wire rate" if overhead else "frame bytes",
-        mtu, workers, ncpu))
+    workers = cfg["workers"] or max(1, min(ncpu, math.ceil(rate / 8000 / REPLAY_FPS_PER_WORKER)))
+    if max_workers and workers > max_workers:
+        print("note: using %d workers (the most this target allows) instead of %d" % (max_workers, workers),
+              file=sys.stderr)
+        workers = max_workers
+    print("%s: %s, %d worker(s) on %d cpu(s). Ctrl-C to stop." % (target, describe(cfg), workers, ncpu))
 
     ctx = mp.get_context("fork")
     stats = ctx.RawArray("Q", 5 * workers)
@@ -859,6 +911,9 @@ def replay_main(args):
     for p in procs:
         p.join()
     frames, nbytes, groups, errs = totals()
+    if not frames:
+        print("nothing was sent", file=sys.stderr)
+        return 1
     elapsed = max(list(stats)[4::5]) / 1e6 or (time.monotonic() - t_start)   # time spent sending
     achieved = (nbytes + overhead * frames) * 8 / elapsed
     print("done: %s frames, %s groups, %.3f GB in %.1fs = %.3f Gbit/s (target %.3f)%s" % (
@@ -869,12 +924,462 @@ def replay_main(args):
     return 0
 
 
+def replay_main(args):
+    """args = IFACE PROTOCOL SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]"""
+    iface = args[0]
+    if (not os.path.isdir("/sys/class/net/" + iface)
+            and iface.lower().replace("-", "").replace("_", "") in PROTOCOLS):
+        print("missing interface: packet-mod.py IFACE %s SPEED [fragment] ...  (interfaces: %s)\n"
+              "for a Napatech port: packet-mod.py napatech %s PORT SPEED [fragment] ..." % (
+                  iface, " ".join(sorted(os.listdir("/sys/class/net"))), iface), file=sys.stderr)
+        return 2
+    try:
+        cfg, _ = parse_generator_args(args[1], args[2], args[3:])
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+
+    sysdir = "/sys/class/net/" + iface
+    if not os.path.isdir(sysdir):
+        print("'%s' is neither a pcap file nor an interface (interfaces: %s)" %
+              (iface, " ".join(os.listdir("/sys/class/net"))), file=sys.stderr)
+        return 2
+    try:
+        open_raw_socket(iface).close()
+    except PermissionError:
+        print("raw sockets need root (CAP_NET_RAW)", file=sys.stderr)
+        return 1
+    try:
+        link = int(open(sysdir + "/speed").read())
+        if 0 < link * 1e6 < cfg["rate"]:
+            print("warning: asked for %.2f Gbit/s but the link speed of %s is %.2f Gbit/s" %
+                  (cfg["rate"] / 1e9, iface, link / 1e3), file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+    cfg["iface"] = iface
+    set_macs(cfg, bytes.fromhex(open(sysdir + "/address").read().strip().replace(":", "")))
+    return run_replay_workers(cfg, iface)
+
+
+# --------------------------------------------------------------------------
+# napatech mode: send on a Napatech SmartNIC port
+#   napatech FILE.pcap PORT ...   replay a pcap with ntpcap_replay (hardware pacing)
+#   napatech PROTOCOL PORT SPEED  random traffic like replay mode, sent through libntapi
+#   ... SPEED pcap                random traffic written to a pcap, looped with ntpcap_replay
+# --------------------------------------------------------------------------
+NAPATECH_WORDS = ("napatech", "nt")
+NT_REPLAY_TOOL = "ntpcap_replay"
+NT_LIBRARY = "libntapi.so"
+NTAPI_VERSION = 2
+NT_STATUS_TIMEOUT = 0x20000000          # "try again later" statuses of NT_NetTxAddPacket
+NT_STATUS_TRYAGAIN = 0x20000001
+NT_NETTX_NUMA_ADAPTER_HB = 0xFFFFFFFF   # TX host buffer from the adapter's NUMA node
+NT_MAX_TX_STREAMS = 16                  # one TX host buffer per worker; ntservice.ini HostBuffersTx default
+NT_SRC_MAC = "02:00:00:00:00:01"        # locally administered source MAC for generated traffic
+NT_PCAP_SIZE_MB = 512                   # default size of the generated pcap in 'pcap' mode
+PCAP_MAGICS = {                                  # magic -> (struct byte order, ticks per second)
+    b"\xd4\xc3\xb2\xa1": ("<", 1000000), b"\xa1\xb2\xc3\xd4": (">", 1000000),
+    b"\x4d\x3c\xb2\xa1": ("<", 1000000000), b"\xa1\xb2\x3c\x4d": (">", 1000000000),
+}
+PCAPNG_MAGIC = b"\x0a\x0d\x0d\x0a"
+
+
+def napatech_file(*parts):
+    """First existing $NAPATECH3_PATH/<parts> or /opt/napatech3/<parts>, else None."""
+    for d in (os.environ.get("NAPATECH3_PATH", ""), "/opt/napatech3"):
+        if d and os.path.exists(os.path.join(d, *parts)):
+            return os.path.join(d, *parts)
+    return None
+
+
+def napatech_tool():
+    """Full path of ntpcap_replay: $NAPATECH3_PATH/bin, /opt/napatech3/bin, then $PATH."""
+    import shutil
+    path = napatech_file("bin", NT_REPLAY_TOOL)
+    return path if path and os.access(path, os.X_OK) else shutil.which(NT_REPLAY_TOOL)
+
+
+def napatech_sender(port, name):
+    """Open a libntapi TX stream on PORT -> (send(frame), close()).
+
+    The frame is passed without FCS; the adapter appends it. send() raises OSError(EAGAIN)
+    when the TX host buffer is full, and OSError(EIO, <NTAPI message>) on other errors."""
+    import ctypes
+    import ctypes.util
+
+    path = napatech_file("lib", NT_LIBRARY) or ctypes.util.find_library("ntapi")
+    if not path:
+        raise OSError(errno.ENOENT, "%s not found (install the Napatech 3GD software or set NAPATECH3_PATH)"
+                      % NT_LIBRARY)
+    lib = ctypes.CDLL(path)
+
+    class Fragment(ctypes.Structure):            # NtNetTxFragment_t
+        _fields_ = [("data", ctypes.c_char_p), ("size", ctypes.c_uint16)]
+
+    lib.NT_Init.argtypes = [ctypes.c_uint32]
+    lib.NT_ExplainError.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    lib.NT_NetTxOpen.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_uint64,
+                                 ctypes.c_uint32, ctypes.c_uint32]
+    lib.NT_NetTxAddPacket.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(Fragment),
+                                      ctypes.c_uint32, ctypes.c_int]
+    lib.NT_NetTxClose.argtypes = [ctypes.c_void_p]
+
+    def explain(status):
+        buf = ctypes.create_string_buffer(128)
+        lib.NT_ExplainError(status, buf, len(buf))
+        return buf.value.decode(errors="replace")
+
+    status = lib.NT_Init(NTAPI_VERSION)
+    if status:
+        raise OSError(errno.EIO, "NT_Init failed: %s (is ntservice running?)" % explain(status))
+    handle = ctypes.c_void_p()
+    status = lib.NT_NetTxOpen(ctypes.byref(handle), name.encode(), 1 << port, NT_NETTX_NUMA_ADAPTER_HB, 0)
+    if status:
+        lib.NT_Done()
+        raise OSError(errno.EIO, "NT_NetTxOpen on port %d failed: %s" % (port, explain(status)))
+
+    frag = Fragment()
+    frag_ptr = ctypes.pointer(frag)
+    add, h = lib.NT_NetTxAddPacket, handle.value
+
+    def send(frame):
+        frag.data = frame
+        frag.size = len(frame)
+        status = add(h, port, frag_ptr, 1, 100)          # wait at most 100 ms for buffer space
+        if status:
+            if status in (NT_STATUS_TIMEOUT, NT_STATUS_TRYAGAIN):
+                raise OSError(errno.EAGAIN, "TX host buffer full")
+            raise OSError(errno.EIO, explain(status))
+
+    def close():
+        lib.NT_NetTxClose(h)                             # queued frames are still sent (CancelTxOnCloseMask)
+        lib.NT_Done()
+
+    return send, close
+
+
+def napatech_probe(port):
+    """Open and close a TX stream in a forked child (the parent must not NT_Init before forking
+    the workers) -> None if it works, else the error text."""
+    ctx = mp.get_context("fork")
+    rd, wr = ctx.Pipe(duplex=False)
+
+    def probe():
+        try:
+            napatech_sender(port, "packet-mod-probe-%d" % os.getpid())[1]()
+            wr.send(None)
+        except OSError as e:
+            wr.send(e.strerror or str(e))
+
+    p = ctx.Process(target=probe)
+    p.start()
+    p.join(30)
+    if p.is_alive():
+        p.kill()
+        return "timed out opening the Napatech TX stream"
+    return rd.recv() if rd.poll() else "probe process died (exit code %s)" % p.exitcode
+
+
+def iter_pcap(path):
+    """Yield (time in ns, frame bytes, original wire length) from a pcap or pcapng file."""
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        if magic == PCAPNG_MAGIC:
+            f.close()
+            from scapy.utils import RawPcapNgReader
+            with RawPcapNgReader(path) as rd:
+                for data, meta in rd:
+                    if getattr(meta, "linktype", 1) != 1:
+                        raise ValueError("only Ethernet (link type 1) captures are supported")
+                    ts = (meta.tshigh << 32) | meta.tslow
+                    yield ts * 1000000000 // meta.tsresol, data, meta.wirelen
+            return
+        if magic not in PCAP_MAGICS:
+            raise ValueError("not a pcap or pcapng file")
+        order, ticks = PCAP_MAGICS[magic]
+        hdr = f.read(20)
+        if len(hdr) < 20 or struct.unpack(order + "HHiIII", hdr)[5] & 0x0FFFFFFF != 1:
+            raise ValueError("only Ethernet (link type 1) captures are supported")
+        rec = struct.Struct(order + "IIII")
+        scale = 1000000000 // ticks
+        while True:
+            h = f.read(16)
+            if len(h) < 16:
+                return
+            sec, frac, caplen, wirelen = rec.unpack(h)
+            data = f.read(caplen)
+            if len(data) < caplen:
+                return                           # truncated last record
+            yield sec * 1000000000 + frac * scale, data, wirelen
+
+
+def write_timed_pcap(records, dst, mode, value, overhead):
+    """Write records [(time ns, frame, wire length)] to dst as a nanosecond pcap with new
+    timestamps -> (frames, bytes, span in ns, truncated).
+
+    The adapter (TxTiming = RELATIVE) reproduces the time between consecutive
+    timestamps, so the timestamps alone set the speed:
+      rate      value bit/s: each frame ends (len + overhead) * 8 / value after the previous one
+      pps       value packets per second
+      multiply  original gaps divided by value
+      top       1 ns apart, i.e. back-to-back at line rate
+    Times are accumulated as floats and rounded per frame, so rounding never drifts."""
+    frames = nbytes = truncated = 0
+    t = 0.0
+    first = None
+    out_ns = 0
+    with open(dst, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B23C4D, 2, 4, 0, 0, 262144, 1))
+        rec = struct.Struct("<IIII")
+        for ts, data, wirelen in records:
+            if mode == "rate":
+                t += (len(data) + overhead) * 8e9 / value
+            elif mode == "pps":
+                t += 1e9 / value
+            elif mode == "multiply":
+                if first is None:
+                    first = ts
+                t = (ts - first) / value
+            else:
+                t += 1.0
+            out_ns = max(out_ns, int(round(t)))      # never let a timestamp go backwards
+            sec, nsec = divmod(out_ns, 1000000000)
+            f.write(rec.pack(sec, nsec, len(data), len(data)))
+            f.write(data)
+            frames += 1
+            nbytes += len(data)
+            truncated += wirelen > len(data)
+    return frames, nbytes, out_ns, truncated
+
+
+def write_retimed_pcap(src, dst, mode, value, overhead):
+    """Copy the pcap / pcapng src to dst with timestamps for the requested speed (see write_timed_pcap)."""
+    return write_timed_pcap(iter_pcap(src), dst, mode, value, overhead)
+
+
+def generated_records(cfg, size_bytes):
+    """Random traffic from the replay-mode generator, as pcap records, until size_bytes of frames.
+    Group numbers count up from 0, so every fragment group in the file has its own (src, dst, ID)."""
+    random.seed(os.urandom(16))
+    pool = [make_entry(cfg) for _ in range(REPLAY_POOL_SIZE)]
+    n = total = 0
+    next_report = time.monotonic() + 2
+    while total < size_bytes:
+        entry = pool[random.randrange(REPLAY_POOL_SIZE)]
+        for frame in group_frames(entry, n):
+            yield 0, frame, len(frame)
+        total += entry[1]
+        n += 1
+        if not n % REPLAY_REFRESH_EVERY:
+            pool[random.randrange(REPLAY_POOL_SIZE)] = make_entry(cfg)
+            if time.monotonic() >= next_report:
+                print("  generating: %.0f%%" % (100.0 * total / size_bytes), flush=True)
+                next_report = time.monotonic() + 2
+
+
+def scratch_pcap(keep, keep_path):
+    """-> (path, is_temporary). keep: keep_path(); else a temporary file in /dev/shm (RAM) if present."""
+    import tempfile
+    if keep:
+        return keep_path(), False
+    fd, path = tempfile.mkstemp(prefix="packet-mod-nt-", suffix=".pcap",
+                                dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+    os.close(fd)
+    return path, True
+
+
+def run_ntpcap_replay(tool, path, port, loops, nocache, duration, how):
+    """Run ntpcap_replay on path; stop it after duration seconds (0 = let it finish) or on Ctrl-C."""
+    import subprocess
+    cmd = [tool, "-f", path, "-p", str(port), "-c", str(loops)]
+    if nocache:
+        cmd.append("-n")
+    print("napatech port %s: %s, %s%s. Ctrl-C to stop." % (
+        port, how, "looping until stopped" if loops == 0 else "%d pass%s" % (loops, "es" if loops > 1 else ""),
+        ", stop after %gs" % duration if duration else ""), flush=True)
+    print("$ " + " ".join(cmd), flush=True)
+
+    t_start = time.monotonic()
+    proc = subprocess.Popen(cmd)
+    try:
+        proc.wait(timeout=duration or None)
+    except subprocess.TimeoutExpired:
+        proc.send_signal(signal.SIGINT)          # same as Ctrl-C: the tool stops and cleans up
+    except KeyboardInterrupt:
+        pass                                     # the tool got the SIGINT too (same process group)
+    try:
+        rc = proc.wait(timeout=10)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt):
+        proc.kill()
+        rc = proc.wait()
+    print("done: %s exited with %d after %.1fs" % (NT_REPLAY_TOOL, rc, time.monotonic() - t_start))
+    return 0 if rc in (0, -signal.SIGINT) else 1
+
+
+def napatech_generate_main(name, port, args):
+    """PROTOCOL PORT SPEED [fragment] [wire] [duration=S] [mtu=N] [workers=N]
+                           [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]"""
+    if not args:
+        print("missing SPEED (examples: 400M, 4G, 2.5G)", file=sys.stderr)
+        return 2
+    pcap_words = ("pcap", "pcapsize", "loop", "nocache", "keep")
+    try:
+        cfg, rest = parse_generator_args(name, args[0], args[1:], extra=pcap_words)
+        use_pcap = "pcap" in rest
+        size_mb, loops = NT_PCAP_SIZE_MB, 0
+        for o in rest:
+            if o.startswith("pcapsize="):
+                size_mb = float(o[9:])
+            elif o.startswith("loop="):
+                loops = int(o[5:])
+            elif o not in ("pcap", "nocache", "keep"):
+                raise ValueError("unknown option '%s'" % o)
+        if not use_pcap and rest:
+            raise ValueError("%s only applies together with 'pcap'" % ", ".join(rest))
+        if size_mb <= 0 or loops < 0:
+            raise ValueError("pcapsize must be > 0 and loop >= 0")
+    except ValueError as e:
+        print(str(e) if str(e) else "bad option value", file=sys.stderr)
+        return 2
+    set_macs(cfg, bytes.fromhex(NT_SRC_MAC.replace(":", "")))
+
+    if not use_pcap:                             # default: live generation through libntapi
+        err = napatech_probe(port)
+        if err:
+            print("napatech: %s" % err, file=sys.stderr)
+            return 1
+        cfg["nt_port"] = port
+        return run_replay_workers(cfg, "napatech port %d" % port, max_workers=NT_MAX_TX_STREAMS)
+
+    tool = napatech_tool()
+    if not tool:
+        print("%s not found: install the Napatech 3GD software (looked in $NAPATECH3_PATH/bin, "
+              "/opt/napatech3/bin and $PATH)" % NT_REPLAY_TOOL, file=sys.stderr)
+        return 1
+    path, temporary = scratch_pcap("keep" in rest, lambda: output_path(
+        os.path.join(os.getcwd(), "generated"), "%s%s-%gM" % (cfg["name"], "-fragmented" if cfg["fragment"] else "",
+                                                               cfg["rate"] / 1e6)))
+    try:
+        print("generating %g MB of %s into %s" % (size_mb, describe(cfg), path), flush=True)
+        frames, nbytes, span, _ = write_timed_pcap(generated_records(cfg, size_mb * 1e6), path, "rate",
+                                                   cfg["rate"], cfg["overhead"])
+        print("%s frames, %.3f MB = %.3f s per pass%s" % (
+            format(frames, ","), nbytes / 1e6, span / 1e9,
+            "" if temporary else " (kept as %s)" % path), flush=True)
+        if loops != 1:
+            print("note: every pass repeats the same packets, so (src, dst, IP ID) tuples are only unique "
+                  "within one pass", file=sys.stderr)
+        return run_ntpcap_replay(tool, path, port, loops, "nocache" in rest, cfg["duration"],
+                                 "%s from a pre-built pcap" % describe(cfg))
+    finally:
+        if temporary and os.path.exists(path):
+            os.unlink(path)
+
+
+def napatech_main(args):
+    """args = FILE PORT [SPEED | x=N | pps=N | topspeed] [loop=N] [wire] [duration=S] [nocache] [keep]
+           or PROTOCOL PORT SPEED [generator options] (see napatech_generate_main)"""
+    if len(args) < 2:
+        print("usage: packet-mod.py napatech <file.pcap> <PORT> [SPEED | x=N | pps=N | topspeed] "
+              "[loop=N] [wire] [duration=S] [nocache] [keep]\n"
+              "       packet-mod.py napatech <PROTOCOL> <PORT> <SPEED> [fragment] [wire] [duration=S] "
+              "[mtu=N] [workers=N] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]", file=sys.stderr)
+        return 2
+    path, port = args[0], args[1]
+    if not port.isdigit():
+        print("PORT must be a Napatech port number (0, 1, ...), got '%s'" % port, file=sys.stderr)
+        return 2
+    if not os.path.isfile(path):
+        if path.lower().replace("-", "").replace("_", "") in PROTOCOLS:
+            return napatech_generate_main(path, int(port), args[2:])
+        print("'%s' is neither a pcap file nor a protocol (%s)" % (path, ", ".join(PROTOCOLS)), file=sys.stderr)
+        return 2
+
+    mode, value, overhead, loops, duration, nocache, keep = "original", 0.0, 0, 1, 0.0, False, False
+    try:
+        for opt in args[2:]:
+            o = opt.lower()
+            if o in ("topspeed", "top", "max", "linerate"):
+                mode = "top"
+            elif o.startswith(("x=", "multiplier=")):
+                mode, value = "multiply", float(o.split("=", 1)[1])
+            elif o.startswith("pps="):
+                mode, value = "pps", float(o[4:])
+            elif o.startswith("loop="):
+                loops = int(o[5:])
+            elif o == "wire":
+                overhead = WIRE_OVERHEAD
+            elif o.startswith("duration="):
+                duration = float(o[9:])
+            elif o == "nocache":
+                nocache = True
+            elif o == "keep":
+                keep = True
+            elif o[:1].isdigit():
+                mode, value = "rate", parse_rate(o)
+            else:
+                print("unknown option '%s'" % opt, file=sys.stderr)
+                return 2
+    except ValueError:
+        print("bad option value in: %s" % " ".join(args[2:]), file=sys.stderr)
+        return 2
+    if mode in ("rate", "pps", "multiply") and value <= 0:
+        print("speed / pps / multiplier must be greater than 0", file=sys.stderr)
+        return 2
+    if loops < 0 or duration < 0:
+        print("loop and duration must be >= 0 (loop=0 repeats until Ctrl-C)", file=sys.stderr)
+        return 2
+    if overhead and mode != "rate":
+        print("note: 'wire' only matters together with a bit rate (SPEED)", file=sys.stderr)
+
+    tool = napatech_tool()
+    if not tool:
+        print("%s not found: install the Napatech 3GD software (looked in $NAPATECH3_PATH/bin, "
+              "/opt/napatech3/bin and $PATH)" % NT_REPLAY_TOOL, file=sys.stderr)
+        return 1
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("warning: the Napatech driver usually needs root", file=sys.stderr)
+
+    if mode == "original":                       # untouched: the tool reads pcap and pcapng itself
+        return run_ntpcap_replay(tool, path, port, loops, nocache, duration, "original timing")
+
+    send_path, temporary = scratch_pcap(keep, lambda: output_path(path, "nt-" + {
+        "rate": "%gM" % (value / 1e6), "pps": "%gpps" % value, "multiply": "x%g" % value, "top": "topspeed"}[mode]))
+    try:
+        try:
+            frames, nbytes, span, truncated = write_retimed_pcap(path, send_path, mode, value, overhead)
+        except (ValueError, struct.error) as e:
+            print("cannot read %s: %s" % (path, e), file=sys.stderr)
+            return 2
+        if not frames:
+            print("no packets in %s" % path, file=sys.stderr)
+            return 2
+        if truncated:
+            print("warning: %d packets were captured truncated (snaplen) and are sent at their "
+                  "captured length" % truncated, file=sys.stderr)
+        how = {"rate": "%.3f Gbit/s (%s)" % (value / 1e9, "wire rate" if overhead else "frame bytes"),
+               "pps": "%s packets/s" % format(value, ",.0f"),
+               "multiply": "%gx original timing" % value, "top": "line rate"}[mode]
+        per_pass = (" = %.3f s per pass" % (span / 1e9)) if mode != "top" else ""
+        print("%s: %s frames, %.3f MB%s" % (os.path.basename(path), format(frames, ","), nbytes / 1e6, per_pass))
+        if not temporary:
+            print("retimed pcap kept as %s" % send_path)
+        return run_ntpcap_replay(tool, send_path, port, loops, nocache, duration, how)
+    finally:
+        if temporary and os.path.exists(send_path):
+            os.unlink(send_path)
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 def main():
     args = sys.argv[1:]
-    if len(args) >= 3 and not os.path.isfile(args[0]) and args[2].lower() not in FRAGMENT_WORDS:
+    if args and args[0].lower() in NAPATECH_WORDS and not os.path.isfile(args[0]):
+        sys.exit(napatech_main(args[1:]))            # napatech FILE|PROTOCOL PORT ...: Napatech port
+    forgot_iface = (len(args) >= 2 and not os.path.isfile(args[0]) and not os.path.isdir("/sys/class/net/" + args[0])
+                    and args[0].lower().replace("-", "").replace("_", "") in PROTOCOLS)
+    if forgot_iface or (len(args) >= 3 and not os.path.isfile(args[0]) and args[2].lower() not in FRAGMENT_WORDS):
         sys.exit(replay_main(args))                  # IFACE PROTOCOL SPEED ...: replay mode
     fragmented = len(args) == 3 and args[2].lower() in ("fragmented", "fragment", "frag")
     if len(args) not in (2, 3) or (len(args) == 3 and not fragmented):
