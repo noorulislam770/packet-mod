@@ -13,6 +13,13 @@ Usage:
                           [workers=N] [mirror=TARGET ...] [pcap [pcapsize=MB] [loop=N] [nocache] [keep]]
     TARGET is nt:PORT (a Napatech port) or a network interface name.
         (napatech mode, see "Napatech mode" below)
+    python3 packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]
+        (HTTP API + web UI, see "Serve mode" below)
+
+PROTOCOL can also be a stack of layers joined with "+", OUTERMOST FIRST: "vlan+vxlan" is
+VXLAN traffic with an 802.1Q tag on the outer frame, "vxlan+gre" is GRE carried inside
+VXLAN. Each layer at most once; "none" only alone. Fragmentation happens at the outer
+IPv4 header of the outermost IP tunnel; L2 layers outside it are added to every fragment.
 
 PROTOCOL is one of:
     vlan        IEEE 802.1Q tag
@@ -131,6 +138,21 @@ Napatech mode (replay a pcap on a Napatech SmartNIC port):
                   but each pass repeats the same packets: tuples are unique per pass only.
                   nocache, keep (pcap kept as ./generated-out-<protocol>-<speed>.pcap) and
                   mirror work as above.
+
+Serve mode (HTTP API + web UI):
+    python3 packet-mod.py serve                                  # http://0.0.0.0:8080/
+    python3 packet-mod.py serve listen=127.0.0.1:9000 config=settings.json start
+
+    Runs the live generator (replay-mode engine, any targets incl. nt:PORT and mirrors)
+    under an HTTP API with a web UI at "/". Layers, rate, wire, fragment %, and mtu
+    change live while sending: the workers pick them up within ~0.2 s; changing the
+    targets or the number of workers restarts the workers. The API runs in threads of
+    the main process and the senders in their own processes, so the API never slows
+    the packet path. config=FILE loads the settings at start and saves every change.
+    There is NO authentication: run it on trusted lab networks only.
+      GET /api/state, GET /api/stats?since=T, GET|PUT|PATCH /api/config,
+      POST /api/start, POST /api/stop, POST /api/layers, DELETE /api/layers/<pos|name>,
+      GET /api/protocols, GET /api/targets      (GET /api lists them)
 """
 import errno
 import math
@@ -644,62 +666,116 @@ def finish_entry(pieces, fix):
     return tuple(frags), total, fix
 
 
-def tunnel_entry(cfg, ctx, length, mtu):
-    """IP based tunnel: encapsulate a random inner frame with the pcap-mode function, then
-    cut the OUTER IPv4 payload into fragments. None if the size does not fit the mode."""
-    raw = random_frame(length, rand_mac_bytes(), rand_mac_bytes(), True)
-    out = cfg["func"](Ether(raw), raw, ctx)                       # Ether / IPv4 (no options) / ...
-    if out[12:14] != b"\x08\x00" or out[14] != 0x45:
-        raise RuntimeError("%s did not return an Ethernet / IPv4 frame" % cfg["name"])
-    proto, payload = out[23], out[34:14 + struct.unpack("!H", out[16:18])[0]]
-    if (len(payload) > mtu - 20) != cfg["fragment"]:
-        return None
-    fix = None
-    if proto == 17 and payload[6:8] != b"\0\0":                   # UDP checksum covers the outer addresses
-        fix = (6, words_sum(out[26:34]))
-    pieces = [(out[:14], frag_flags(pos, more, cfg["fragment"]), 20 + len(chunk), proto, chunk)
-              for pos, chunk, more in split_datagram(payload, cfg["fragment"], mtu - 20)]
-    return finish_entry(pieces, fix)
+# Layer stacks: a list of protocols, OUTERMOST FIRST, e.g. ["vlan", "vxlan"] = a VLAN tag on the
+# outer frame of VXLAN traffic. Written "vlan+vxlan" on the command line.
+LAYER_ALIASES = {"dot1ad": "qinq", "pppoe": "ppp", "gtpu": "gtp"}
+MAX_LAYERS = 6
+TUNNEL_BUDGET = 90                 # bytes reserved per IP tunnel when sizing whole datagrams
+L2_LAYER_BUDGET = 30               # bytes reserved per L2 layer inside a tunnel
 
 
-def l2_entry(cfg, ctx, length, mtu):
-    """L2-only mode: fragment the packet's own IPv4 packet and let the pcap-mode function
-    add the tag / header to every fragment (as pcap mode does)."""
-    ip_pkt = random_ip_packet(length, False)
-    proto, src_dst = ip_pkt[9], ip_pkt[12:20]
-    fix = (6 if proto == 17 else 16, words_sum(src_dst)) if proto in (6, 17) else None
+def parse_layers(spec):
+    """'vlan+vxlan' / ['vlan', 'vxlan'] -> canonical list, outermost first. Raises ValueError."""
+    items = spec.split("+") if isinstance(spec, str) else list(spec)
+    layers = []
+    for item in items:
+        key = str(item).strip().lower().replace("-", "").replace("_", "")
+        key = LAYER_ALIASES.get(key, key)
+        if key not in PROTOCOLS:
+            raise ValueError("unknown protocol '%s' (choose from: %s)" % (item, ", ".join(PROTOCOLS)))
+        layers.append(key)
+    if not layers:
+        raise ValueError("no protocol given")
+    if "none" in layers:
+        if len(layers) > 1:
+            raise ValueError("'none' cannot be combined with other layers")
+        return layers
+    if len(set(layers)) != len(layers):
+        raise ValueError("a layer can be used only once per stack: %s" % "+".join(layers))
+    if len(layers) > MAX_LAYERS:
+        raise ValueError("at most %d layers" % MAX_LAYERS)
+    return layers
+
+
+def stack_split(layers):
+    """-> (inner, outer) in the order they are applied (innermost first). inner ends with the
+    outermost IP tunnel, whose IPv4 header is the one that gets fragmented; outer are the L2
+    layers outside it, added to every fragment. inner is empty for a stack of L2 layers only."""
+    order = list(reversed(layers))
+    last_ip = max((i for i, name in enumerate(order) if name not in L2_ONLY), default=-1)
+    return order[:last_ip + 1], order[last_ip + 1:]
+
+
+def is_layer_spec(text):
+    try:
+        parse_layers(text)
+        return True
+    except ValueError:
+        return False
+
+
+def stack_label(layers):
+    return "+".join(layers)
+
+
+def stack_entry(cfg, ctxs, length, mtu):
+    """One datagram through the whole layer stack -> entry, or None if the size does not fit."""
+    inner, outer = stack_split(cfg["layers"])
+    fragment = cfg["fragment"]
+    if inner:
+        frame = random_frame(length, rand_mac_bytes(), rand_mac_bytes(), True)
+        for name in inner:
+            frame = PROTOCOLS[name](Ether(frame), frame, ctxs[name])
+        if frame[12:14] != b"\x08\x00" or frame[14] != 0x45:
+            raise RuntimeError("%s did not return an Ethernet / IPv4 frame" % inner[-1])
+        proto = frame[23]
+        payload = frame[34:14 + struct.unpack("!H", frame[16:18])[0]]
+        if (len(payload) > mtu - 20) != fragment:
+            return None
+        fix = (6, words_sum(frame[26:34])) if proto == 17 and payload[6:8] != b"\0\0" else None
+        link, src_dst = frame[:14], frame[26:34]
+    else:
+        ip_pkt = random_ip_packet(length, False)
+        proto, src_dst, payload = ip_pkt[9], ip_pkt[12:20], ip_pkt[20:]
+        fix = (6 if proto == 17 else 16, words_sum(src_dst)) if proto in (6, 17) else None
+        link = cfg["dmac"] + cfg["smac"] + b"\x08\x00"
     src, dst = struct.unpack("!II", src_dst)
-    link = cfg["dmac"] + cfg["smac"] + b"\x08\x00"
     pieces = []
-    for pos, chunk, more in split_datagram(ip_pkt[20:], cfg["fragment"], mtu - 20):
-        ff, tl = frag_flags(pos, more, cfg["fragment"]), 20 + len(chunk)
+    for pos, chunk, more in split_datagram(payload, fragment, mtu - 20):
+        ff, tl = frag_flags(pos, more, fragment), 20 + len(chunk)
         ip = IPV4_HEADER.pack(0x45, 0, tl, 0, ff, 64, proto, 0, src, dst) + chunk
         frame = link + ip
-        out = cfg["func"](Ether(frame), frame, ctx)
-        if not out.endswith(ip):
-            raise RuntimeError("%s does not keep the IPv4 packet at the end of the frame" % cfg["name"])
-        pieces.append((out[:len(out) - tl], ff, tl, proto, chunk))
+        for name in outer:                       # L2 layers outside the fragmented IP: on every fragment
+            frame = PROTOCOLS[name](Ether(frame), frame, ctxs[name])
+        if not frame.endswith(ip):
+            raise RuntimeError("%s does not keep the IPv4 packet at the end of the frame" % name)
+        pieces.append((frame[:len(frame) - tl], ff, tl, proto, chunk))
     return finish_entry(pieces, fix)
 
 
 def make_entry(cfg):
-    """One random, pre-built datagram. Its fields are fresh random values (own make_context()),
-    and nothing in it depends on the group's IP ID / src / dst, which are patched when sending."""
-    name, fragment = cfg["name"], cfg["fragment"]
-    l2_only = name in L2_ONLY
-    mtu = cfg["mtu"] - (8 if name in ("ppp", "pppoe") else 0)      # PPPoE + PPP come out of the MTU
-    ctx = make_context(fragment)
-    ctx["mac_src"], ctx["mac_dst"] = cfg["mac_src"], cfg["mac_dst"]
+    """One random, pre-built datagram. Its fields are fresh random values (own make_context() per
+    layer), and nothing in it depends on the group's IP ID / src / dst, which are patched when sending."""
+    layers, fragment = cfg["layers"], cfg["fragment"]
+    inner, outer = stack_split(layers)
+    ctxs = {}
+    for name in layers:
+        ctxs[name] = make_context(fragment)
+    for name in ([inner[-1]] if inner else []) + outer:     # layers that build the on-wire Ethernet header
+        ctxs[name]["mac_src"], ctxs[name]["mac_dst"] = cfg["mac_src"], cfg["mac_dst"]
+    mtu = cfg["mtu"] - (8 if "ppp" in outer or (not inner and "ppp" in layers) else 0)   # PPPoE + PPP
+    tunnels = len([n for n in inner if n not in L2_ONLY])
+    reserve = TUNNEL_BUDGET * tunnels + L2_LAYER_BUDGET * (len(inner) - tunnels)
     for _ in range(100):
         if fragment:
-            length = random.randint(mtu + 1, 3 * mtu) if l2_only else random.randint(mtu - 100, 3 * mtu)
+            length = random.randint(mtu + 1, 3 * mtu) if not inner else random.randint(mtu - 100, 3 * mtu)
         else:
-            top = mtu if l2_only else mtu - 90                       # leave room for the tunnel headers
+            top = max(64, mtu - reserve)                       # leave room for the tunnel headers
             length = random.randint(64, min(300, top)) if random.random() < 0.4 else random.randint(min(300, top), top)
-        entry = (l2_entry if l2_only else tunnel_entry)(cfg, ctx, max(length, 64), mtu)
+        entry = stack_entry(cfg, ctxs, max(length, 64), mtu)
         if entry:
             return entry
-    raise RuntimeError("could not size a %s datagram for mtu %d" % (name, cfg["mtu"]))
+    raise RuntimeError("could not size a %s datagram for mtu %d" % (stack_label(layers), cfg["mtu"]))
 
 
 def group_ids(n):
@@ -730,31 +806,91 @@ def group_frames(entry, n):
     return out
 
 
+POOL_START = 32                    # entries built up front per pool; the rest are added while sending
+POOL_GROW_EVERY = 8                # consider growing an unfilled pool every N groups ...
+POOL_GROW_BUDGET = 0.1             # ... while growing has used less than this share of the time
+
+
 class TrafficSource:
     """Random datagrams for the generator modes, with cfg["frag_share"] (0..1) of them fragmented.
 
     Two pools of pre-built entries, plain and fragmented; every group draws from the
     fragmented pool with probability frag_share, so even a small share like 2 % gets the
-    full variety of a pool. Entries are slowly replaced so field values keep changing."""
+    full variety of a pool. With grow=True (senders) pools start small (POOL_START) and
+    grow while sending, using at most POOL_GROW_BUDGET of the time, so a new source - at
+    start or after a live change - is ready in a few ms and the rate holds while the
+    variety fills in. grow=False builds the full pools up front (pcap generation).
+    Entries are slowly replaced so field values keep changing."""
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, grow=True):
         share = cfg["frag_share"]
         self.share = share
         self.cfgs = (dict(cfg, fragment=False), dict(cfg, fragment=True))
         nfrag = 0 if share <= 0 else max(64, int(round(REPLAY_POOL_SIZE * share)))
         nplain = 0 if share >= 1 else max(64, REPLAY_POOL_SIZE - nfrag)
-        self.pools = ([make_entry(self.cfgs[0]) for _ in range(nplain)],
-                      [make_entry(self.cfgs[1]) for _ in range(nfrag)])
+        self.sizes = (nplain, nfrag)
+        start = POOL_START if grow else REPLAY_POOL_SIZE
+        self.pools = ([make_entry(self.cfgs[0]) for _ in range(min(nplain, start))],
+                      [make_entry(self.cfgs[1]) for _ in range(min(nfrag, start))])
         self.count = 0
+        self.t_start = time.perf_counter()
+        self.grow_time = 0.0
+        self.growing = any(len(self.pools[i]) < self.sizes[i] for i in (0, 1))
 
     def next(self):
         """-> (entry, fragmented)"""
         frag = 0 < self.share and (self.share >= 1 or random.random() < self.share)
         pool = self.pools[frag]
         self.count += 1
+        if self.growing and not self.count % POOL_GROW_EVERY:
+            t = time.perf_counter()
+            if self.grow_time < POOL_GROW_BUDGET * (t - self.t_start):
+                i = min((j for j in (0, 1) if len(self.pools[j]) < self.sizes[j]),
+                        key=lambda j: len(self.pools[j]) / self.sizes[j])        # least filled pool
+                self.pools[i].append(make_entry(self.cfgs[i]))
+                self.grow_time += time.perf_counter() - t
+                self.growing = any(len(self.pools[j]) < self.sizes[j] for j in (0, 1))
         if not self.count % REPLAY_REFRESH_EVERY:
             pool[random.randrange(len(pool))] = make_entry(self.cfgs[frag])
         return pool[random.randrange(len(pool))], frag
+
+
+class LiveConfig:
+    """Traffic settings shared with the worker processes, changeable while they run.
+
+    A seqlock over shared memory: the writer makes the version odd, writes the JSON,
+    makes it even again; a reader keeps a copy only if it saw the same even version
+    before and after reading. Workers poll it with every stats update (5x a second)."""
+    SIZE = 1 << 16
+
+    def __init__(self, ctx):
+        self.version = ctx.RawValue("Q", 0)
+        self.blob = ctx.RawArray("c", self.SIZE)
+
+    def publish(self, settings):
+        import json
+        data = json.dumps(settings).encode()
+        if len(data) + 4 > self.SIZE:
+            raise ValueError("settings too large")
+        self.version.value += 1
+        self.blob[:4 + len(data)] = struct.pack("<I", len(data)) + data
+        self.version.value += 1
+        return self.version.value
+
+    def read(self, seen):
+        """-> (version, settings) if there is a newer consistent version than seen, else None."""
+        import json
+        v1 = self.version.value
+        if v1 == seen or v1 & 1:
+            return None
+        size = struct.unpack("<I", self.blob[:4])[0]
+        data = self.blob[4:4 + size]
+        if self.version.value != v1:
+            return None
+        return v1, json.loads(data)
+
+
+LIVE_KEYS = ("layers", "frag_share", "mtu", "rate", "overhead")   # what a running worker can change
 
 
 def parse_share(text):
@@ -834,13 +970,21 @@ def open_sender(cfg, idx, stop):
     return send, close
 
 
-STATS_SLOTS = 6                                  # per worker: frames, bytes, groups, errors, active us, fragmented groups
+STATS_SLOTS = 7       # per worker: frames, bytes, groups, errors, active us, fragmented groups, live version
 
 
-def replay_worker(idx, nworkers, cfg, stats, stop):
-    """Send striped group numbers idx, idx + nworkers, ... paced to this worker's share of the speed."""
+def replay_worker(idx, nworkers, cfg, stats, stop, live=None):
+    """Send striped group numbers idx, idx + nworkers, ... paced to this worker's share of the speed.
+    With live (a LiveConfig), settings in LIVE_KEYS are picked up while running."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     random.seed(os.urandom(16))                  # forked workers must not share one random sequence
+    cfg = dict(cfg)
+    applied = 0
+    if live:
+        got = live.read(0)
+        if got:
+            applied = got[0]
+            cfg.update(got[1])
     source = TrafficSource(cfg)
     try:
         send, close = open_sender(cfg, idx, stop)
@@ -861,7 +1005,7 @@ def replay_worker(idx, nworkers, cfg, stats, stop):
         fl = group_frames(entry, n)
         for f in fl:
             errs += send(f)
-        n += nworkers
+        n += nworkers                            # group numbers keep counting across live changes
         groups += 1
         fgroups += frag
         frames += len(fl)
@@ -879,12 +1023,23 @@ def replay_worker(idx, nworkers, cfg, stats, stop):
         elif now - due > 0.1:
             t0 += now - due - 0.02               # fell far behind: drop the debt, no catch-up burst
         if now >= next_pub:
-            stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((now - t_begin) * 1e6), fgroups)
+            stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((now - t_begin) * 1e6), fgroups,
+                                              applied)
             next_pub = now + 0.2
             if stop.is_set() or (deadline and now >= deadline):
                 break
+            got = live.read(applied) if live else None
+            if got:
+                applied, new = got
+                rebuild = any(new.get(k, cfg[k]) != cfg[k] for k in ("layers", "frag_share", "mtu"))
+                cfg.update((k, new[k]) for k in LIVE_KEYS if k in new)
+                cfg["fragment"] = cfg["frag_share"] > 0
+                if rebuild:
+                    source = TrafficSource(cfg)
+                rate, overhead = cfg["rate"] / nworkers, cfg["overhead"]
+                t0, bits = perf(), 0.0           # pace the new settings from now on
     close()
-    stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((perf() - t_begin) * 1e6), fgroups)
+    stats[base:base + STATS_SLOTS] = (frames, nbytes, groups, errs, int((perf() - t_begin) * 1e6), fgroups, applied)
 
 
 def parse_rate(text):
@@ -905,17 +1060,14 @@ def parse_generator_args(name, speed, opts, extra=()):
     """PROTOCOL SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N] [mirror=TARGET ...]
     -> (cfg, leftover options). Options whose word (before '=') is in extra are handed back
     for the caller. mirror targets are returned unchecked in cfg["mirrors"]. Raises ValueError."""
-    key = name.lower().replace("-", "").replace("_", "")
-    func = PROTOCOLS.get(key)
-    if func is None:
-        raise ValueError("unknown protocol '%s' (choose from: %s)" % (name, ", ".join(PROTOCOLS)))
+    layers = parse_layers(name)
     try:
         rate = parse_rate(speed)
     except ValueError:
         rate = 0
     if rate <= 0:
         raise ValueError("bad speed '%s' (examples: 400M, 4G, 2.5G)" % speed)
-    cfg = {"name": key, "func": func, "frag_share": 0.0, "mtu": 1500, "rate": rate, "overhead": 0,
+    cfg = {"layers": layers, "name": stack_label(layers), "frag_share": 0.0, "mtu": 1500, "rate": rate, "overhead": 0,
            "duration": 0.0, "workers": 0, "mirrors": []}
     rest = []
     for opt in opts:
@@ -991,13 +1143,13 @@ def set_macs(cfg, smac):
 
 
 def describe(cfg):
-    name, share = cfg["name"], cfg["frag_share"]
+    share = cfg["frag_share"]
     frag = ""
     if share > 0:
-        frag = " + %s fragmentation%s" % ("outer-IP" if name not in L2_ONLY else "IP",
+        frag = " + %s fragmentation%s" % ("outer-IP" if stack_split(cfg["layers"])[0] else "IP",
                                           "" if share >= 1 else " of %g%% of datagrams" % (share * 100))
     return "%s%s at %.3f Gbit/s (%s), mtu %d" % (
-        name, frag, cfg["rate"] / 1e9, "wire rate" if cfg["overhead"] else "frame bytes", cfg["mtu"])
+        stack_label(cfg["layers"]), frag, cfg["rate"] / 1e9, "wire rate" if cfg["overhead"] else "frame bytes", cfg["mtu"])
 
 
 def run_replay_workers(cfg, max_workers=0):
@@ -1041,7 +1193,7 @@ def run_replay_workers(cfg, max_workers=0):
     stop.set()
     for p in procs:
         p.join()
-    frames, nbytes, groups, errs, _, fgroups = totals()
+    frames, nbytes, groups, errs, _, fgroups, _ = totals()
     if not frames:
         print("nothing was sent", file=sys.stderr)
         return 1
@@ -1060,7 +1212,7 @@ def replay_main(args):
     """args = IFACE PROTOCOL SPEED [fragment[=N%]] [wire] [duration=S] [mtu=N] [workers=N] [mirror=TARGET]"""
     iface = args[0]
     if (not os.path.isdir("/sys/class/net/" + iface)
-            and iface.lower().replace("-", "").replace("_", "") in PROTOCOLS):
+            and is_layer_spec(iface)):
         print("missing interface: packet-mod.py IFACE %s SPEED [fragment] ...  (interfaces: %s)\n"
               "for a Napatech port: packet-mod.py napatech %s PORT SPEED [fragment] ..." % (
                   iface, " ".join(sorted(os.listdir("/sys/class/net"))), iface), file=sys.stderr)
@@ -1284,7 +1436,7 @@ def generated_records(cfg, size_bytes, counts=None):
     Group numbers count up from 0, so every fragment group in the file has its own (src, dst, ID).
     counts (a dict), if given, gets "groups" and "fragmented"."""
     random.seed(os.urandom(16))
-    source = TrafficSource(cfg)
+    source = TrafficSource(cfg, grow=False)
     n = total = nfrag = 0
     next_report = time.monotonic() + 2
     while total < size_bytes:
@@ -1416,7 +1568,7 @@ def napatech_generate_main(name, port, args):
     share = cfg["frag_share"]
     frag_tag = "" if not share else "-fragmented" if share >= 1 else "-fragmented%g" % (share * 100)
     path, temporary = scratch_pcap("keep" in rest, lambda: output_path(
-        os.path.join(os.getcwd(), "generated"), "%s%s-%gM" % (cfg["name"], frag_tag, cfg["rate"] / 1e6)))
+        os.path.join(os.getcwd(), "generated"), "%s%s-%gM" % ("-".join(cfg["layers"]), frag_tag, cfg["rate"] / 1e6)))
     try:
         print("generating %g MB of %s into %s" % (size_mb, describe(cfg), path), flush=True)
         counts = {}
@@ -1452,8 +1604,14 @@ def napatech_main(args):
         print("PORT must be a Napatech port number (0, 1, ...), got '%s'" % port, file=sys.stderr)
         return 2
     if not os.path.isfile(path):
-        if path.lower().replace("-", "").replace("_", "") in PROTOCOLS:
+        if is_layer_spec(path):
             return napatech_generate_main(path, int(port), args[2:])
+        if "+" in path:                          # a layer stack with a mistake: say which
+            try:
+                parse_layers(path)
+            except ValueError as e:
+                print(e, file=sys.stderr)
+                return 2
         print("'%s' is neither a pcap file nor a protocol (%s)" % (path, ", ".join(PROTOCOLS)), file=sys.stderr)
         return 2
 
@@ -1540,14 +1698,482 @@ def napatech_main(args):
 
 
 # --------------------------------------------------------------------------
+# serve mode: HTTP API + web UI to run and reconfigure the generator while it runs
+#   packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]
+# The API runs in threads of this process; the senders are separate worker processes
+# (as in replay mode), so serving requests never slows the packet path.
+# --------------------------------------------------------------------------
+SERVE_LISTEN = "0.0.0.0:8080"
+SERVE_HISTORY = 600                       # seconds of 1 s stats samples kept for the UI chart
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+DEFAULT_SETTINGS = {"layers": ["gre"], "rate": "100M", "wire": False, "fragment_percent": 0, "mtu": 1500,
+                    "workers": 0, "targets": [], "duration": 0}
+PROTOCOL_INFO = {
+    "vlan": "IEEE 802.1Q tag", "qinq": "IEEE 802.1ad S-tag + C-tag", "vntag": "Cisco VN-Tag (0x8926)",
+    "fabricpath": "Cisco FabricPath (0x8903)", "trill": "TRILL, RFC 6325 (0x22F3)",
+    "ppp": "PPPoE session + PPP, RFC 2516", "none": "no extra layer (plain IP)",
+    "nvgre": "NVGRE, RFC 7637", "l2tp": "L2TPv2 over UDP 1701", "lisp": "LISP data plane, UDP 4341",
+    "geneve": "GENEVE, UDP 6081", "vxlan": "VXLAN, UDP 4789", "gre": "GRE with key + sequence",
+    "gtp": "GTPv1-U, UDP 2152",
+}
+
+
+def settings_to_cfg(settings):
+    """API settings (JSON) -> (generator cfg, normalized settings). Raises ValueError."""
+    s = dict(DEFAULT_SETTINGS)
+    unknown = set(settings) - set(DEFAULT_SETTINGS)
+    if unknown:
+        raise ValueError("unknown setting(s): %s" % ", ".join(sorted(unknown)))
+    s.update(settings)
+    layers = parse_layers(s["layers"])
+    try:
+        rate = float(s["rate"]) if isinstance(s["rate"], (int, float)) else parse_rate(str(s["rate"]))
+    except ValueError:
+        rate = 0
+    if rate <= 0:
+        raise ValueError("bad rate '%s' (examples: 400M, 2.5G, or bits per second as a number)" % s["rate"])
+    try:
+        float(str(s["fragment_percent"]).rstrip("%"))
+    except ValueError:
+        raise ValueError("bad fragment_percent '%s' (0..100)" % s["fragment_percent"])
+    share = parse_share(str(s["fragment_percent"]))
+    mtu, workers, duration = int(s["mtu"]), int(s["workers"]), float(s["duration"])
+    if not 576 <= mtu <= 16000:
+        raise ValueError("mtu must be 576..16000")
+    if workers < 0 or duration < 0:
+        raise ValueError("workers and duration must be >= 0")
+    if isinstance(s["targets"], str):
+        s["targets"] = [t for t in s["targets"].replace(",", " ").split() if t]
+    targets = [parse_target(str(t)) for t in s["targets"]]
+    if len(set(targets)) != len(targets):
+        raise ValueError("a target is listed twice")
+    cfg = {"layers": layers, "name": stack_label(layers), "frag_share": share, "fragment": share > 0, "mtu": mtu,
+           "rate": rate, "overhead": WIRE_OVERHEAD if s["wire"] else 0, "duration": duration, "workers": workers,
+           "targets": targets, "mirrors": []}
+    s.update(layers=layers, rate=s["rate"] if isinstance(s["rate"], str) else rate, wire=bool(s["wire"]),
+             fragment_percent=share * 100, mtu=mtu, workers=workers, duration=duration,
+             targets=[t if k == "if" else "nt:%d" % t for k, t in targets])
+    return cfg, s
+
+
+def live_part(cfg):
+    return {k: cfg[k] for k in LIVE_KEYS}
+
+
+def wanted_workers(cfg):
+    ncpu = os.cpu_count() or 1
+    n = cfg["workers"] or max(1, min(ncpu, math.ceil(cfg["rate"] / 8000 / REPLAY_FPS_PER_WORKER)))
+    return min(n, NT_MAX_TX_STREAMS) if any(k == "nt" for k, _ in cfg["targets"]) else n
+
+
+def napatech_ports():
+    """Port numbers of the installed Napatech adapters, from adapterinfo ([] if none)."""
+    import re
+    import subprocess
+    tool = napatech_file("bin", "adapterinfo")
+    if not tool:
+        return []
+    try:
+        out = subprocess.run([tool], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    ports = []
+    for lo, hi in re.findall(r"Port Range:\s*(\d+)\s*-\s*(\d+)", out):
+        ports.extend(range(int(lo), int(hi) + 1))
+    return ports
+
+
+def list_interfaces():
+    out = []
+    for name in sorted(os.listdir("/sys/class/net")):
+        d = "/sys/class/net/" + name
+
+        def rd(f, default=""):
+            try:
+                return open(os.path.join(d, f)).read().strip()
+            except OSError:
+                return default
+        try:
+            speed = int(rd("speed", "-1"))
+        except ValueError:
+            speed = -1
+        out.append({"name": name, "mac": rd("address"), "mtu": int(rd("mtu", "0") or 0), "state": rd("operstate"),
+                    "speed_mbps": speed if speed > 0 else None})
+    return out
+
+
+class Controller:
+    """Owns the settings and the running workers; every method is safe to call from API threads."""
+
+    def __init__(self, settings=None, save_path=None):
+        import collections
+        import threading
+        self.lock = threading.RLock()
+        self.settings = settings_to_cfg(settings or {})[1]
+        self.save_path = save_path
+        self.run = None
+        self.history = collections.deque(maxlen=SERVE_HISTORY)
+        self.message = "stopped"
+        self.ports_cache = None
+        threading.Thread(target=self._sampler, name="stats-sampler", daemon=True).start()
+
+    # ---- running -------------------------------------------------------------------------
+    def start(self):
+        with self.lock:
+            if self.run:
+                raise RuntimeError("already running")
+            cfg, _ = settings_to_cfg(self.settings)
+            if not cfg["targets"]:
+                raise ValueError("no target: add an interface or nt:PORT to targets")
+            err = check_targets(cfg["targets"], cfg["rate"])
+            if err:
+                raise ValueError(err)
+            kind, value = cfg["targets"][0]
+            smac = (bytes.fromhex(NT_SRC_MAC.replace(":", "")) if kind == "nt" else
+                    bytes.fromhex(open("/sys/class/net/%s/address" % value).read().strip().replace(":", "")))
+            set_macs(cfg, smac)
+            workers = wanted_workers(cfg)
+            ctx = mp.get_context("fork")
+            live = LiveConfig(ctx)
+            version = live.publish(live_part(cfg))
+            stats = ctx.RawArray("Q", STATS_SLOTS * workers)
+            stop = ctx.Event()
+            procs = [ctx.Process(target=replay_worker, args=(i, workers, cfg, stats, stop, live), daemon=True)
+                     for i in range(workers)]
+            for p in procs:
+                p.start()
+            self.run = {"cfg": cfg, "workers": workers, "procs": procs, "stats": stats, "stop": stop, "live": live,
+                        "version": version, "started": time.time(), "last": None, "totals": None}
+            self.message = "running %s on %s, %d worker(s)" % (describe(cfg), ", ".join(
+                target_label(t) for t in cfg["targets"]), workers)
+            print(self.message, flush=True)
+
+    def stop(self, message="stopped"):
+        with self.lock:
+            run, self.run = self.run, None
+            if not run:
+                return
+            run["stop"].set()
+            for p in run["procs"]:
+                p.join(5)
+                if p.is_alive():
+                    p.kill()
+                    p.join()
+            self._sample(run)
+            self.message = message
+            print(message, flush=True)
+
+    def update(self, changes, replace=False):
+        """Change the settings; a running generator takes them live, or restarts if it must."""
+        with self.lock:
+            merged = dict(changes) if replace else dict(self.settings, **changes)
+            cfg, settings = settings_to_cfg(merged)
+            old = self.settings
+            self.settings = settings
+            self._save()
+            run = self.run
+            if not run:
+                return "saved"
+            restart = (cfg["targets"] != run["cfg"]["targets"] or cfg["duration"] != run["cfg"]["duration"]
+                       or wanted_workers(cfg) != run["workers"])
+            if restart:
+                self.stop("restarting with new targets / workers")
+                try:
+                    self.start()
+                except (ValueError, RuntimeError, OSError):
+                    self.settings = old
+                    self._save()
+                    raise
+                return "restarted"
+            run["version"] = run["live"].publish(live_part(cfg))
+            run["cfg"].update(live_part(cfg))
+            self.message = "running %s on %s, %d worker(s)" % (describe(run["cfg"]), ", ".join(
+                target_label(t) for t in run["cfg"]["targets"]), run["workers"])
+            return "live"
+
+    def add_layer(self, layer, position=0):
+        layers = list(self.settings["layers"])
+        if layers == ["none"]:
+            layers = []
+        position = max(0, min(int(position), len(layers)))
+        layers.insert(position, layer)
+        return self.update({"layers": layers})
+
+    def remove_layer(self, which):
+        layers = list(self.settings["layers"])
+        if str(which).isdigit():
+            idx = int(which)
+            if not 0 <= idx < len(layers):
+                raise ValueError("no layer at position %s" % which)
+        else:
+            key = LAYER_ALIASES.get(str(which).lower(), str(which).lower())
+            if key not in layers:
+                raise ValueError("layer '%s' is not in the stack %s" % (which, stack_label(layers)))
+            idx = layers.index(key)
+        del layers[idx]
+        return self.update({"layers": layers or ["none"]})
+
+    def _save(self):
+        if self.save_path:
+            import json
+            tmp = self.save_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.settings, f, indent=2)
+            os.replace(tmp, self.save_path)
+
+    # ---- stats ---------------------------------------------------------------------------
+    def _sample(self, run):
+        s = list(run["stats"])
+        tot = [sum(s[j::STATS_SLOTS]) for j in range(6)]
+        applied = min(s[6::STATS_SLOTS]) if s else 0
+        now = time.time()
+        sample = {"t": round(now, 3), "frames": tot[0], "bytes": tot[1], "groups": tot[2], "errors": tot[3],
+                  "fragmented": tot[5], "gbps": 0.0, "fps": 0.0, "gps": 0.0, "frag_pct": 0.0,
+                  "target_gbps": run["cfg"]["rate"] / 1e9, "applied": applied >= run["version"]}
+        last = run["last"]
+        if last:
+            dt = now - last["t"]
+            if dt > 0:
+                ovh = run["cfg"]["overhead"]
+                dframes = tot[0] - last["frames"]
+                sample["gbps"] = round(((tot[1] - last["bytes"]) + ovh * dframes) * 8 / dt / 1e9, 4)
+                sample["fps"] = round(dframes / dt)
+                dgroups = tot[2] - last["groups"]
+                sample["gps"] = round(dgroups / dt)
+                sample["frag_pct"] = round(100.0 * (tot[5] - last["fragmented"]) / dgroups, 2) if dgroups else 0.0
+        run["last"] = sample
+        self.history.append(sample)
+        return sample
+
+    def _sampler(self):
+        while True:
+            time.sleep(1.0)
+            with self.lock:
+                run = self.run
+                if not run:
+                    continue
+                self._sample(run)
+                if not any(p.is_alive() for p in run["procs"]):
+                    done = run["cfg"]["duration"] and time.time() - run["started"] >= run["cfg"]["duration"] - 1
+                    self.stop("finished (duration reached)" if done else
+                              "workers exited - see the server log (target down? permissions?)")
+
+    # ---- views ---------------------------------------------------------------------------
+    def state(self):
+        with self.lock:
+            run = self.run
+            out = {"running": bool(run), "message": self.message, "settings": self.settings,
+                   "description": describe(settings_to_cfg(self.settings)[0])}
+            if run:
+                last = run["last"] or {}
+                out.update(workers=run["workers"], started=run["started"], uptime=round(time.time() - run["started"], 1),
+                           targets=[target_label(t) for t in run["cfg"]["targets"]], stats=last,
+                           applied=bool(last.get("applied")))
+            elif self.history:
+                out["stats"] = self.history[-1]
+            return out
+
+    def stats_since(self, since):
+        with self.lock:
+            return [s for s in self.history if s["t"] > since]
+
+    def targets(self):
+        if self.ports_cache is None:
+            self.ports_cache = napatech_ports()
+        return {"interfaces": list_interfaces(), "napatech_ports": self.ports_cache}
+
+
+def make_api_handler(ctl):
+    import json
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import urlparse, parse_qs
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "packet-mod"
+
+        def log_message(self, fmt, *args):      # quiet: one line per change, not per poll
+            pass
+
+        def _send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body, indent=1).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if not n:
+                return {}
+            body = json.loads(self.rfile.read(n))
+            if not isinstance(body, dict):
+                raise ValueError("JSON object expected")
+            return body
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def _route(self, method):
+            url = urlparse(self.path)
+            path = url.path.rstrip("/") or "/"
+            try:
+                if method == "GET" and path in ("/", "/index.html"):
+                    try:
+                        with open(os.path.join(WEB_DIR, "index.html"), "rb") as f:
+                            return self._send(200, f.read(), "text/html; charset=utf-8")
+                    except OSError:
+                        return self._send(404, {"error": "web/index.html not found next to packet-mod.py"})
+                if method == "GET" and path == "/api":
+                    return self._send(200, {"endpoints": API_ENDPOINTS})
+                if method == "GET" and path == "/api/state":
+                    return self._send(200, ctl.state())
+                if method == "GET" and path == "/api/stats":
+                    since = float(parse_qs(url.query).get("since", ["0"])[0])
+                    return self._send(200, ctl.stats_since(since))
+                if method == "GET" and path == "/api/protocols":
+                    return self._send(200, [{"name": n, "kind": "l2" if n in L2_ONLY else "ip-tunnel",
+                                             "description": PROTOCOL_INFO.get(n, "")}
+                                            for n in PROTOCOLS if n not in LAYER_ALIASES])
+                if method == "GET" and path == "/api/targets":
+                    return self._send(200, ctl.targets())
+                if path == "/api/config":
+                    if method == "GET":
+                        return self._send(200, ctl.settings)
+                    if method in ("PUT", "PATCH"):
+                        how = ctl.update(self._body(), replace=method == "PUT")
+                        self._log("config %s -> %s" % (method, how))
+                        return self._send(200, dict(ctl.state(), applied_as=how))
+                if method == "POST" and path == "/api/start":
+                    body = self._body()
+                    if body:
+                        ctl.update(body)
+                    ctl.start()
+                    return self._send(200, ctl.state())
+                if method == "POST" and path == "/api/stop":
+                    ctl.stop()
+                    return self._send(200, ctl.state())
+                if method == "POST" and path == "/api/layers":
+                    body = self._body()
+                    how = ctl.add_layer(body.get("layer", ""), body.get("position", 0))
+                    return self._send(200, dict(ctl.state(), applied_as=how))
+                if method == "DELETE" and path.startswith("/api/layers/"):
+                    how = ctl.remove_layer(path.rsplit("/", 1)[1])
+                    return self._send(200, dict(ctl.state(), applied_as=how))
+                return self._send(404, {"error": "no such endpoint: %s %s" % (method, path), "endpoints": API_ENDPOINTS})
+            except RuntimeError as e:
+                return self._send(409, {"error": str(e)})
+            except (ValueError, TypeError, KeyError) as e:
+                return self._send(400, {"error": str(e)})
+
+        def _log(self, text):
+            print("api %s: %s" % (self.client_address[0], text), flush=True)
+
+        def do_GET(self):
+            self._route("GET")
+
+        def do_POST(self):
+            self._route("POST")
+
+        def do_PUT(self):
+            self._route("PUT")
+
+        def do_PATCH(self):
+            self._route("PATCH")
+
+        def do_DELETE(self):
+            self._route("DELETE")
+
+    return Handler
+
+
+API_ENDPOINTS = [
+    "GET    /                 web UI",
+    "GET    /api/state        running?, settings, live stats",
+    "GET    /api/stats?since=T  1 s stats samples newer than unix time T (last 10 min)",
+    "GET    /api/config       current settings",
+    "PUT    /api/config       replace the settings (applied live when running)",
+    "PATCH  /api/config       change some settings, e.g. {\"rate\": \"2G\", \"fragment_percent\": 5}",
+    "POST   /api/start        start sending (optional body: settings to change first)",
+    "POST   /api/stop         stop sending",
+    "POST   /api/layers       add a layer: {\"layer\": \"vlan\", \"position\": 0}  (0 = outermost)",
+    "DELETE /api/layers/X     remove a layer by position or name",
+    "GET    /api/protocols    available layers",
+    "GET    /api/targets      interfaces and Napatech ports",
+]
+
+
+def serve_main(args):
+    """args = [listen=HOST:PORT] [config=FILE.json] [start]"""
+    import json
+    from http.server import ThreadingHTTPServer
+    listen, config_path, autostart = SERVE_LISTEN, None, False
+    for opt in args:
+        word, _, val = opt.partition("=")
+        if word == "listen" and val:
+            listen = val if ":" in val else "0.0.0.0:" + val
+        elif word == "config" and val:
+            config_path = val
+        elif opt == "start":
+            autostart = True
+        else:
+            print("usage: packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [start]", file=sys.stderr)
+            return 2
+    settings = {}
+    if config_path and os.path.exists(config_path):
+        try:
+            with open(config_path) as f:
+                settings = json.load(f)
+        except (OSError, ValueError) as e:
+            print("cannot read %s: %s" % (config_path, e), file=sys.stderr)
+            return 2
+    try:
+        ctl = Controller(settings, config_path)
+    except ValueError as e:
+        print("bad settings in %s: %s" % (config_path, e), file=sys.stderr)
+        return 2
+    host, _, port = listen.rpartition(":")
+    try:
+        server = ThreadingHTTPServer((host or "0.0.0.0", int(port)), make_api_handler(ctl))
+    except (OSError, ValueError) as e:
+        print("cannot listen on %s: %s" % (listen, e), file=sys.stderr)
+        return 1
+    server.daemon_threads = True
+    print("packet-mod API + web UI on http://%s:%s/  (no authentication - trusted lab networks only)" % (
+        host or "0.0.0.0", port), flush=True)
+    if config_path:
+        print("settings are saved to %s" % config_path, flush=True)
+    if autostart:
+        try:
+            ctl.start()
+        except (ValueError, RuntimeError, OSError) as e:
+            print("cannot start: %s" % e, file=sys.stderr)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    ctl.stop("server shut down")
+    server.server_close()
+    return 0
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 def main():
     args = sys.argv[1:]
+    if args and args[0] == "serve" and not os.path.isfile(args[0]):
+        sys.exit(serve_main(args[1:]))               # HTTP API + web UI
     if args and args[0].lower() in NAPATECH_WORDS and not os.path.isfile(args[0]):
         sys.exit(napatech_main(args[1:]))            # napatech FILE|PROTOCOL PORT ...: Napatech port
     forgot_iface = (len(args) >= 2 and not os.path.isfile(args[0]) and not os.path.isdir("/sys/class/net/" + args[0])
-                    and args[0].lower().replace("-", "").replace("_", "") in PROTOCOLS)
+                    and is_layer_spec(args[0]))
     frag_word = len(args) >= 3 and args[2].lower().partition("=")[0] in FRAGMENT_WORDS
     if forgot_iface or (len(args) >= 3 and not os.path.isfile(args[0]) and not frag_word):
         sys.exit(replay_main(args))                  # IFACE PROTOCOL SPEED ...: replay mode
@@ -1564,10 +2190,12 @@ def main():
         fragmented = frag_share > 0
 
     in_path = args[0]
-    name = args[1].lower().replace("-", "").replace("_", "")
-    func = PROTOCOLS.get(name)
-    if func is None:
-        sys.exit("unknown protocol '%s' (choose from: %s)" % (args[1], ", ".join(PROTOCOLS)))
+    try:
+        layers = parse_layers(args[1])
+    except ValueError as e:
+        sys.exit(str(e))
+    name = "-".join(layers)
+    inner, outer = stack_split(layers)
 
     packets = rdpcap(in_path)
     if len(packets) == 0:
@@ -1575,7 +2203,14 @@ def main():
     if not isinstance(packets[0], Ether):
         sys.exit("only Ethernet (link type 1) captures are supported")
 
-    ctx = make_context(fragmented)
+    ctxs = {layer: make_context(fragmented) for layer in layers}     # one coherent tunnel / tag set per run
+
+    def apply_layers(names, frame, pkt):
+        for layer in names:
+            frame = PROTOCOLS[layer](pkt if pkt is not None else Ether(frame), frame, ctxs[layer])
+            pkt = None                           # the next layer sees the new frame
+        return frame
+
     frames = []                      # (time in microseconds, frame bytes)
     nfrag = 0                        # input packets that were actually split
     for pkt in packets:
@@ -1583,13 +2218,13 @@ def main():
         if len(raw) < 14:
             out = [raw]
         elif fragmented and random.random() < frag_share:
-            if name in L2_ONLY:      # fragment the packet's own IP header, tag each fragment
-                out = [func(pkt, f, ctx) for f in fragment_ipv4(raw)]
-            else:                    # encapsulate first, then fragment the outer IP packet
-                out = fragment_ipv4(func(pkt, raw, ctx))
+            # encapsulate up to the outermost IP tunnel (if any), fragment that IPv4 packet,
+            # then add the L2 layers outside it to every fragment
+            base = apply_layers(inner, raw, pkt) if inner else raw
+            out = [apply_layers(outer, f, None if inner else pkt) for f in fragment_ipv4(base)]
             nfrag += len(out) > 1    # IPv6 / non-IP / already-fragmented packets stay whole
         else:
-            out = [func(pkt, raw, ctx)]
+            out = [apply_layers(inner + outer, raw, pkt)]
         t_us = int(round(float(pkt.time) * 1e6))
         for i, frame in enumerate(out):
             frames.append((t_us + i, frame))     # fragments follow each other by 1 us
