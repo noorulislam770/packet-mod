@@ -2,3 +2,5 @@
 *.pcapng
 venv/
 __pycache__/
+uploads/
+settings.json

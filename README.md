@@ -2,12 +2,14 @@
 
 Generate tunnelled and tagged test traffic for network devices: packet brokers, DPI engines, firewalls, load balancers and NIC offloads.
 
-[`packet-mod.py`](packet-mod.py) is a single script with two modes. Both modes use the same header-building code, so a VXLAN, GRE or GTP-U header has the same format whichever mode you use.
+[`packet-mod.py`](packet-mod.py) is a single script with several modes. All modes use the same header-building code, so a VXLAN, GRE or GTP-U header has the same format whichever mode you use. Layers can be stacked (`vlan+vxlan`, `qinq+gre`, …), see [Layer stacks](#layer-stacks).
 
 | Mode | Command | What it does | Output |
 |------|---------|--------------|--------|
 | **pcap mode** | `packet-mod.py <file.pcap> <protocol> [fragmented[=N%]]` | Reads an existing capture and wraps **every packet** in a tunnel or tag. It can also fragment the packets. | A new `.pcap` file |
 | **replay mode** | `packet-mod.py <iface> <protocol> <speed> [options]` | Builds random traffic of the chosen tunnel or tag and sends it out of a network interface at a fixed rate (for example `4G`). | Live traffic on the wire |
+| **Napatech mode** | `packet-mod.py napatech <file.pcap or protocol> <port> ...` | Replays a pcap, or generates live traffic, on a Napatech SmartNIC port. | Live traffic on the wire |
+| **serve mode** | `packet-mod.py serve` | HTTP API and web UI: run the generator and change layers, rate and fragmentation while it runs, or replay an uploaded or server-side pcap. | Live traffic, controlled from a browser or scripts |
 
 To replay a `.pcap` produced by pcap mode at a chosen speed, use [tcpreplay](https://tcpreplay.appneta.com/); see [Replaying pcaps at different speeds](#replaying-pcaps-at-different-speeds).
 
@@ -23,6 +25,9 @@ To replay a `.pcap` produced by pcap mode at a chosen speed, use [tcpreplay](htt
 - [Replay mode: live traffic at a fixed rate](#replay-mode-live-traffic-at-a-fixed-rate)
 - [Napatech mode: replay a pcap on a Napatech SmartNIC](#napatech-mode-replay-a-pcap-on-a-napatech-smartnic)
 - [Napatech mode: live traffic without a pcap](#napatech-mode-live-traffic-without-a-pcap)
+- [Layer stacks](#layer-stacks)
+- [Serve mode: API and web UI](#serve-mode-api-and-web-ui)
+- [Configuration (.env)](#configuration-env)
 - [How it works](#how-it-works)
 - [Verifying the output](#verifying-the-output)
 - [Limitations](#limitations)
@@ -91,6 +96,7 @@ sudo venv/bin/python packet-mod.py ens1 vxlan 1G
 
 The script looks at its arguments:
 
+- **Serve mode** if the first argument is `serve` and no file of that name exists.
 - **Napatech mode** if the first argument is `napatech` (or `nt`) and no file of that name exists. The second argument is either a pcap file (replay it) or a protocol (generate traffic).
 - **Replay mode** if there are at least three arguments, the first one is **not an existing file**, and the third one is not `fragmented` / `fragment` / `frag`. The first argument must then be a network interface listed in `/sys/class/net`.
 - **Pcap mode** otherwise.
@@ -453,6 +459,141 @@ Notes:
 
 ---
 
+## Layer stacks
+
+Wherever a protocol is expected, a stack of layers joined with `+` also works. List the layers **outermost first**, the order they appear on the wire:
+
+| Stack | On the wire |
+| --- | --- |
+| `vlan+vxlan` | Eth / 802.1Q / IPv4 / UDP / VXLAN / inner frame |
+| `qinq+gre` | Eth / S-tag / C-tag / IPv4 / GRE / inner IP |
+| `vxlan+gre` | Eth / IPv4 / UDP / VXLAN / Eth / IPv4 / GRE / inner IP (GRE inside VXLAN) |
+| `vntag+qinq+nvgre` | Eth / VN-Tag / S-tag / C-tag / IPv4 / NVGRE / inner frame |
+
+```bash
+python3 packet-mod.py capture.pcap vlan+vxlan fragmented=10
+sudo python3 packet-mod.py ens1 qinq+gre 2G fragment=5
+sudo python3 packet-mod.py napatech vlan+gre+vxlan 0 1G
+```
+
+Rules:
+
+- Each layer can be used once per stack, and `none` only on its own. At most 6 layers.
+- **Fragmentation** happens at the outer IPv4 header of the **outermost IP tunnel**. L2 layers outside it (VLAN, QinQ, VN-Tag, FabricPath, TRILL, PPPoE) are repeated on every fragment, like a tag on each frame. With L2 layers only, the packet's own IPv4 header is fragmented, as in single-protocol mode.
+- A layer inside a tunnel goes into the tunnel's payload. The tunnels keep their RFC behaviour: VXLAN and NVGRE strip an 802.1Q tag from their inner frame, so `vxlan+vlan` gives plain VXLAN. Tunnels that carry IP (GRE, GTP-U, LISP, L2TP) drop the inner Ethernet header together with any tag on it.
+- Each layer gets its own random values (VNI, key, TEID, tags, …), and inner tunnels get their own outer addresses.
+
+---
+
+## Serve mode: API and web UI
+
+```text
+sudo python3 packet-mod.py serve [listen=HOST:PORT] [config=FILE.json] [uploads=DIR] [browse=DIR] [start]
+```
+
+Runs the live generator, or a pcap replay, under an HTTP API with a web UI. The defaults are `listen=0.0.0.0:8080`, no config file, and not started. Open `http://<host>:8080/` in a browser.
+
+> **There is no authentication.** Anyone who can reach the port can start traffic on the box's interfaces. Run it only on a trusted, isolated lab network, or use `listen=127.0.0.1:8080` and an SSH tunnel.
+
+- **Web UI**: live throughput, frames/s, fragmented share, errors, and a 10-minute throughput chart. You can edit the layer stack (add outermost or innermost, reorder, remove), the rate, wire overhead, fragment %, MTU, workers, duration and the targets (primary plus mirrors), then **Apply**.
+- **Live changes**: layers, rate, `wire`, fragment % and MTU are applied to the running workers within about 0.2 s, with no restart. Group numbers keep counting, so (src IP, dst IP, IP ID) tuples stay unique across changes. Changing the targets, the number of workers (including a rate change that needs more workers) or the duration restarts the workers automatically. The response says which happened: `"applied_as": "live" | "restarted" | "saved"`.
+- **Separate from the packet path**: the API and the stats sampler are threads in the main process, while the senders are their own processes (the replay-mode workers), so requests never slow sending. After a live change, new datagram pools are built gradually, using at most 10 % of a worker's time, so the rate holds while the variety fills in.
+- **`config=FILE.json`**: settings are loaded from the file at start and written back after every change, so a restart picks up where you left off. `start` begins sending immediately.
+- **Replaying a pcap** (**Replay a pcap** in the UI, `"mode": "pcap"` in the API): the chosen file is replayed on the same targets, with `ntpcap_replay` for Napatech ports and `tcpreplay` for interfaces. All targets replay the same file at the same time. Speeds: original timing, a bit rate, ×N, packets/s or top speed. Any speed other than original timing first rewrites the timestamps into a temporary copy in `/dev/shm`, in a background thread, so large files don't block the API. The UI shows the expected rate, the length of one pass, passes done, each tool's state and the tools' output. A replay cannot change while it runs, so changing its settings restarts it.
+- **Choosing the file**, in three ways:
+  - **Upload** from the browser, by drag and drop or a file picker, with a progress bar. Files are streamed to `uploads=DIR` (default `uploads/` next to the script) and checked: anything that isn't a pcap or pcapng is rejected and deleted. Names are reduced to a plain file name, so they can't escape the folder.
+  - **Uploaded files**: the list of earlier uploads, to select or delete.
+  - **Browse server**: a file browser over the server's folders that lists folders and `.pcap`, `.pcapng`, `.cap` and `.dmp` files only, under `browse=DIR` (default `/`). Selecting a file shows its format, size, packet count, captured duration and average rate.
+- **Hosting the UI elsewhere**: `web/index.html` is one static file. Served from another host, it talks to the API given by `?api=http://<server>:8080`; the API sends CORS headers.
+
+### Settings
+
+| Key | Example | Meaning |
+| --- | --- | --- |
+| `mode` | `"generate"` | `generate` (live generator) or `pcap` (replay a file) |
+| `layers` | `["vlan", "vxlan"]` | Layer stack, outermost first; `["none"]` for plain IP |
+| `rate` | `"1G"`, `"400M"`, `250000000` | Bits per second |
+| `wire` | `false` | Count FCS + preamble + IFG (24 B per frame) in the rate |
+| `fragment_percent` | `5` | Share of datagrams that are fragmented, 0–100 |
+| `mtu` | `1500` | IP MTU, 576–16000 |
+| `workers` | `0` | Sender processes, `0` = automatic (at most 16 with a Napatech target) |
+| `targets` | `["nt:0", "eno3"]` | First = primary; the rest get an identical copy of every frame |
+| `duration` | `0` | Stop after N seconds; `0` = until stopped |
+| `pcap_file` | `"/data/capture.pcapng"` | File to replay in `pcap` mode (an absolute path on the server) |
+| `pcap_speed` | `"original"`, `"4G"`, `"x=10"`, `"pps=100000"`, `"topspeed"` | Replay speed |
+| `loop` | `1` | Passes over the file; `0` = until stopped |
+| `nocache` | `false` | Don't preload the file (`ntpcap_replay -n`, no `tcpreplay --preload-pcap`) |
+
+Settings that don't apply to the current mode are kept and ignored, so switching modes back and forth loses nothing.
+
+### API
+
+| Method and path | Body | Does |
+| --- | --- | --- |
+| `GET /api/state` | | Running?, settings, latest stats, workers, targets |
+| `GET /api/stats?since=T` | | 1-second samples newer than Unix time `T` (last 10 minutes) |
+| `GET /api/config` | | Current settings |
+| `PUT /api/config` | all settings | Replace the settings (live if running) |
+| `PATCH /api/config` | some settings | Change only those, e.g. `{"rate": "2G"}` |
+| `POST /api/start` | optional settings | Start sending, after applying the body |
+| `POST /api/stop` | | Stop sending |
+| `POST /api/layers` | `{"layer": "vlan", "position": 0}` | Insert a layer; position 0 = outermost |
+| `DELETE /api/layers/<pos or name>` | | Remove a layer |
+| `GET /api/protocols` | | Available layers, with kind (`l2` / `ip-tunnel`) |
+| `GET /api/targets` | | Interfaces and Napatech ports |
+| `GET /api/files` | | Uploaded pcaps and the upload folder |
+| `POST /api/files?name=F[&select=1]` | the file, as the raw request body | Upload a pcap or pcapng. `select=1` also switches to `pcap` mode with this file |
+| `DELETE /api/files/F` | | Delete an uploaded file (refused while it is being replayed) |
+| `GET /api/browse?path=D` | | Folders and pcap files in `D` (within `browse=DIR`) |
+| `GET /api/pcapinfo?path=F` | | Format, size, packets, captured duration and average rate of a capture (a scan of at most 3 s; `partial` if cut short) |
+
+Errors return HTTP 400 (bad settings), 409 (already running) or 404, with `{"error": "..."}`.
+
+```bash
+API=http://lab-host:8080
+curl -X POST $API/api/start -d '{"layers": ["vlan", "vxlan"], "rate": "1G", "fragment_percent": 5, "targets": ["nt:0", "eno3"]}'
+curl -X PATCH $API/api/config -d '{"rate": "2G", "fragment_percent": 2}'     # live
+curl -X POST $API/api/layers -d '{"layer": "qinq", "position": 0}'           # QinQ outermost, live
+curl -X DELETE $API/api/layers/vlan                                          # live
+curl $API/api/state
+curl -X POST $API/api/stop
+
+# upload a capture, select it, replay it at 2 Gbit/s on Napatech port 0 and eno3, 10 passes
+curl -X POST "$API/api/files?name=capture.pcapng&select=1" --data-binary @capture.pcapng
+curl -X POST $API/api/start -d '{"pcap_speed": "2G", "loop": 10, "targets": ["nt:0", "eno3"]}'
+```
+
+---
+
+## Configuration (.env)
+
+Values that used to be hard-coded are read from `.env` next to `packet-mod.py`. The file is tracked in git and lists every key with its default and a comment. Edit it to change, for example, the server port without touching the code:
+
+```bash
+# .env
+PMOD_SERVE_PORT=9090
+PMOD_DEFAULT_TARGETS=nt:0,eno3
+```
+
+Every key starts with `PMOD_`. A value is taken from the first of these that sets it:
+
+1. command-line arguments (`listen=`, `uploads=`, `browse=`, `mtu=`, ...)
+2. the real environment, e.g. `PMOD_SERVE_PORT=9000 python3 packet-mod.py serve`
+3. the `.env` file
+4. the default in the code
+
+To use another file, set `PMOD_ENV_FILE=/path/to/lab.env`; packet-mod exits if that file can't be read. The file format is `KEY=VALUE` per line. Comments start with `#`, and `export` prefixes and quotes are allowed. Relative paths are resolved against the script's folder. A bad value, such as a non-numeric port or a malformed MAC, stops packet-mod with an error that names the key.
+
+| Group | Keys |
+| --- | --- |
+| Serve mode | `SERVE_HOST`, `SERVE_PORT`, `SERVE_CONFIG`, `SERVE_AUTOSTART`, `SERVE_HISTORY`, `WEB_DIR`, `UPLOAD_DIR`, `BROWSE_ROOT`, `PCAP_EXTENSIONS`, `PCAP_INFO_SECONDS`, `TOOL_LOG_LINES` |
+| Serve-mode starting settings | `DEFAULT_MODE`, `DEFAULT_LAYERS`, `DEFAULT_RATE`, `DEFAULT_WIRE`, `DEFAULT_FRAGMENT_PERCENT`, `DEFAULT_WORKERS`, `DEFAULT_TARGETS`, `DEFAULT_DURATION`, `DEFAULT_PCAP_FILE`, `DEFAULT_PCAP_SPEED`, `DEFAULT_LOOP`, `DEFAULT_NOCACHE` |
+| Generator | `DEFAULT_MTU`, `DST_MAC`, `SRC_MAC`, `WIRE_OVERHEAD`, `MIN_FRAME`, `FPS_PER_WORKER`, `POOL_*`, `STATS_INTERVAL`, `SEND_RETRY_SLEEP`, `MAX_LAYERS`, `TUNNEL_BUDGET`, `L2_LAYER_BUDGET` |
+| Pcap mode | `FRAGMENT_PERCENT` (default share for `fragmented`), `MIN_FIRST_FRAGMENT`, `QINQ_S_TPID` |
+| Napatech | `NAPATECH_PATH` (the `NAPATECH3_PATH` variable wins if set), `NT_MAX_TX_STREAMS`, `NT_PCAP_SIZE_MB`, `NT_TX_TIMEOUT_MS`, `NT_PROBE_TIMEOUT`, `TMP_DIR` |
+
+`.env` is tracked, so don't put passwords or tokens in it. For per-machine changes, use the environment or a separate `PMOD_ENV_FILE`.
+
 ## How it works
 
 ### Shared protocol builders
@@ -514,6 +655,9 @@ Known false alarms in Wireshark/tshark:
 
 ## Limitations
 
+- Serve mode has no authentication or TLS. The file browser can list folders and pcap files anywhere under `browse=DIR`, which defaults to `/`, so restrict it with `browse=/data/pcaps` on shared networks.
+- In pcap replay mode the UI shows the expected rate from the file and the speed setting, not a measured rate. The replay tools pace the traffic and print their own totals in the tool output.
+- Wireshark's FabricPath (`cfp`) dissector reports TCP and ICMP checksum errors on FabricPath frames, and does not reassemble fragments behind it. The packets themselves are correct; Scapy verifies them. This is a dissector quirk.
 - IPv4 outer headers only; there is no IPv6 underlay.
 - Pcap mode input must be an Ethernet capture. Other link types (Linux cooked/SLL, raw IP, 802.11) are rejected.
 - Pcap mode loads the whole capture into memory, so very large files need a lot of RAM.

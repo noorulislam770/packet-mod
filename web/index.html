@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>packet-mod</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #5f6b7a; --line: #dfe3e8;
+    --accent: #2f6fdb; --accent-soft: #e8f0fd; --ok: #1f8a4c; --ok-soft: #e3f4ea;
+    --warn: #b3261e; --warn-soft: #fbe9e7; --l2: #7a4cc2; --l2-soft: #f1eafb; --ip: #0f7c8c; --ip-soft: #e2f3f5;
+    --chart-target: #9aa5b1;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #13161a; --card: #1c2026; --text: #e6e9ed; --muted: #98a2ae; --line: #2e343c;
+      --accent: #6b9ef0; --accent-soft: #1e2a3d; --ok: #5cc98a; --ok-soft: #17301f;
+      --warn: #f08a80; --warn-soft: #3a1d1b; --l2: #b799ea; --l2-soft: #2a2238; --ip: #5cc3d1; --ip-soft: #16302f;
+      --chart-target: #5f6b7a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 14px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--card); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: var(--line); color: var(--muted); }
+  .pill.on { background: var(--ok-soft); color: var(--ok); }
+  #message { color: var(--muted); font-size: 13px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  main { max-width: 1240px; margin: 0 auto; padding: 20px 24px 60px; display: grid; gap: 16px; grid-template-columns: repeat(12, 1fr); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); margin: 0 0 12px; font-weight: 650; }
+  .kpis { grid-column: span 12; display: grid; grid-template-columns: repeat(6, 1fr); gap: 16px; padding: 0; background: none; border: 0; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi .label { font-size: 12px; color: var(--muted); }
+  .kpi .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .kpi .sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .chart { grid-column: span 12; }
+  canvas { width: 100%; height: 180px; display: block; }
+  .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 6px; }
+  .stack { grid-column: span 5; }
+  .traffic { grid-column: span 4; }
+  .targets { grid-column: span 3; }
+  @media (max-width: 1000px) { .stack, .traffic, .targets { grid-column: span 12; } .kpis { grid-template-columns: repeat(3, 1fr); } }
+  .wire, .payload { font-size: 12px; color: var(--muted); padding: 6px 10px; border: 1px dashed var(--line); border-radius: 8px; text-align: center; }
+  ol.layers { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 6px; }
+  ol.layers li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); }
+  ol.layers li.l2 { background: var(--l2-soft); border-color: transparent; }
+  ol.layers li.ip-tunnel { background: var(--ip-soft); border-color: transparent; }
+  ol.layers .name { font-weight: 650; min-width: 84px; }
+  ol.layers li.l2 .name { color: var(--l2); }
+  ol.layers li.ip-tunnel .name { color: var(--ip); }
+  ol.layers .desc { flex: 1; color: var(--muted); font-size: 12px; }
+  ol.layers .frag { font-size: 11px; font-weight: 600; color: var(--accent); }
+  .icon { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px 6px; border-radius: 6px; font-size: 14px; }
+  .icon:hover:not(:disabled) { background: var(--line); color: var(--text); }
+  .icon:disabled { opacity: .3; cursor: default; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  label.field { display: grid; gap: 4px; margin-bottom: 12px; font-size: 12px; color: var(--muted); }
+  label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; margin-bottom: 12px; }
+  input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; }
+  input[type=number] { width: 100%; }
+  input[type=range] { width: 100%; padding: 0; accent-color: var(--accent); }
+  .inline { display: flex; gap: 6px; }
+  .inline input { flex: 1; }
+  button.btn { font: inherit; font-weight: 600; border-radius: 8px; padding: 7px 14px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
+  button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.btn.danger { background: var(--warn-soft); border-color: transparent; color: var(--warn); }
+  button.btn:disabled { opacity: .5; cursor: default; }
+  ul.tlist { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 6px; }
+  ul.tlist li { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; }
+  ul.tlist .role { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; min-width: 56px; }
+  ul.tlist .t { flex: 1; font-weight: 600; }
+  .actions { grid-column: span 12; display: flex; gap: 10px; align-items: center; justify-content: flex-end; position: sticky; bottom: 0; padding: 12px 0; background: linear-gradient(transparent, var(--bg) 30%); }
+  .actions .hint { color: var(--muted); font-size: 13px; margin-right: auto; }
+  .dirty { color: var(--accent) !important; font-weight: 600; }
+  #toast { position: fixed; right: 20px; bottom: 20px; max-width: 460px; padding: 10px 14px; border-radius: 8px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.15); display: none; z-index: 5; }
+  #toast.ok { display: block; background: var(--ok-soft); color: var(--ok); }
+  #toast.err { display: block; background: var(--warn-soft); color: var(--warn); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .modebar { grid-column: span 12; display: flex; gap: 14px; align-items: center; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--card); }
+  .seg button { font: inherit; font-weight: 600; border: 0; background: none; color: var(--muted); padding: 8px 16px; cursor: pointer; }
+  .seg button.on { background: var(--accent); color: #fff; }
+  body.mode-pcap .gen-only, body.mode-generate .pcap-only { display: none !important; }
+  .pcapcard { grid-column: span 9; }
+  @media (max-width: 1000px) { .pcapcard { grid-column: span 12; } }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+  .tabs button { font: inherit; border: 0; background: none; padding: 7px 12px; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tabs button.on { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .drop { border: 2px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); cursor: pointer; }
+  .drop.over { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  progress { width: 100%; height: 8px; margin-top: 10px; accent-color: var(--accent); }
+  .flist { list-style: none; margin: 0; padding: 0; max-height: 300px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  .flist li { display: flex; gap: 10px; align-items: center; padding: 7px 10px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .flist li:last-child { border-bottom: 0; }
+  .flist li:hover { background: var(--accent-soft); }
+  .flist li.sel { background: var(--accent-soft); font-weight: 600; }
+  .flist .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .flist .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .crumbs { font-size: 13px; margin-bottom: 8px; display: flex; flex-wrap: wrap; gap: 2px; align-items: center; }
+  .crumbs a { color: var(--accent); cursor: pointer; text-decoration: none; }
+  .crumbs a:hover { text-decoration: underline; }
+  .selected { padding: 10px 12px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); margin-bottom: 14px; }
+  .selected .path { font-weight: 650; word-break: break-all; }
+  .speedgrid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 1000px) { .speedgrid { grid-template-columns: repeat(2, 1fr); } }
+  .logcard { grid-column: span 12; }
+  pre.log { margin: 0; max-height: 260px; overflow: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); white-space: pre-wrap; word-break: break-all; }
+</style>
+</head>
+<body>
+<header>
+  <h1>packet-mod</h1>
+  <span id="pill" class="pill">stopped</span>
+  <span id="message"></span>
+  <button id="startstop" class="btn primary">Start</button>
+</header>
+
+<main>
+  <div class="modebar">
+    <span class="seg"><button id="modeGen">Generate traffic</button><button id="modePcap">Replay a pcap</button></span>
+    <span class="muted" id="modeHint"></span>
+  </div>
+
+  <section class="kpis pcap-only">
+    <div class="kpi"><div class="label">Replay</div><div class="value" id="p-state">–</div><div class="sub" id="p-tools">–</div></div>
+    <div class="kpi"><div class="label">Expected rate</div><div class="value" id="p-rate">–</div><div class="sub">paced by the replay tools</div></div>
+    <div class="kpi"><div class="label">One pass</div><div class="value" id="p-pass">–</div><div class="sub" id="p-frames">–</div></div>
+    <div class="kpi"><div class="label">Passes</div><div class="value" id="p-passes">–</div><div class="sub" id="p-loop">–</div></div>
+    <div class="kpi"><div class="label">Elapsed</div><div class="value" id="p-elapsed">–</div><div class="sub" id="p-since">–</div></div>
+    <div class="kpi"><div class="label">File</div><div class="value" id="p-size" style="font-size:16px;word-break:break-all">–</div><div class="sub" id="p-file">–</div></div>
+  </section>
+
+  <section class="kpis gen-only">
+    <div class="kpi"><div class="label">Throughput</div><div class="value" id="k-gbps">–</div><div class="sub" id="k-target">target –</div></div>
+    <div class="kpi"><div class="label">Frames / s</div><div class="value" id="k-fps">–</div><div class="sub" id="k-gps">– groups/s</div></div>
+    <div class="kpi"><div class="label">Fragmented</div><div class="value" id="k-frag">–</div><div class="sub" id="k-fragt">target –</div></div>
+    <div class="kpi"><div class="label">Sent</div><div class="value" id="k-groups">–</div><div class="sub" id="k-bytes">–</div></div>
+    <div class="kpi"><div class="label">Send errors</div><div class="value" id="k-errors">–</div><div class="sub" id="k-applied">–</div></div>
+    <div class="kpi"><div class="label">Uptime</div><div class="value" id="k-uptime">–</div><div class="sub" id="k-workers">–</div></div>
+  </section>
+
+  <section class="card chart gen-only">
+    <h2>Throughput, last 10 minutes</h2>
+    <canvas id="chart"></canvas>
+    <div class="legend"><span><i style="background:var(--accent)"></i>sent (Gbit/s)</span><span><i style="background:var(--chart-target)"></i>target</span></div>
+  </section>
+
+  <section class="card stack gen-only">
+    <h2>Layer stack <span class="muted" style="text-transform:none;letter-spacing:0">(outermost first)</span></h2>
+    <div class="wire">on the wire: Ethernet</div>
+    <ol class="layers" id="layers"></ol>
+    <div class="payload">random IPv4 / IPv6 payload: UDP, TCP, ICMP</div>
+    <div class="row">
+      <select id="addLayer"></select>
+      <button class="btn" id="addOuter">Add outermost</button>
+      <button class="btn" id="addInner">Add innermost</button>
+    </div>
+    <p class="muted" id="fragNote"></p>
+  </section>
+
+  <section class="card traffic gen-only">
+    <h2>Traffic</h2>
+    <label class="field">Rate
+      <span class="inline"><input type="number" id="rate" min="0" step="any"><select id="rateUnit"><option>K</option><option selected>M</option><option>G</option></select></span>
+    </label>
+    <label class="check"><input type="checkbox" id="wire"> Count wire overhead (FCS + preamble + IFG)</label>
+    <label class="field">Fragmented datagrams: <b id="fragLabel">0 %</b>
+      <span class="inline"><input type="range" id="fragRange" min="0" max="100" step="0.5"><input type="number" id="frag" min="0" max="100" step="any" style="max-width:80px"></span>
+    </label>
+    <label class="field">IP MTU<input type="number" id="mtu" min="576" max="16000"></label>
+    <label class="field">Workers (0 = automatic)<input type="number" id="workers" min="0"></label>
+    <label class="field">Stop after seconds (0 = run until stopped)<input type="number" id="duration" min="0"></label>
+  </section>
+
+  <section class="card pcapcard pcap-only">
+    <h2>Pcap to replay</h2>
+    <div class="selected" id="selBox"><div class="muted">No file selected: upload one, or pick one from the server.</div></div>
+    <div class="tabs"><button id="tabUpload" class="on">Upload</button><button id="tabUploaded">Uploaded files</button><button id="tabBrowse">Browse server</button></div>
+    <div id="paneUpload">
+      <label class="drop" id="drop"><input type="file" id="fileInput" accept=".pcap,.pcapng,.cap,.dmp" hidden>
+        Drop a .pcap / .pcapng here, or click to choose a file<br><span class="muted" id="uploadDir"></span></label>
+      <progress id="upProgress" max="1" value="0" hidden></progress>
+      <div class="muted" id="upText"></div>
+    </div>
+    <div id="paneUploaded" hidden><ul class="flist" id="uploadedList"></ul></div>
+    <div id="paneBrowse" hidden><div class="crumbs" id="crumbs"></div><ul class="flist" id="browseList"></ul></div>
+
+    <h2 style="margin-top:18px">Replay speed</h2>
+    <div class="speedgrid">
+      <label class="field">Speed
+        <select id="pSpeedMode"><option value="original">Original timing</option><option value="rate">Bit rate</option>
+          <option value="x">Multiplier (x faster)</option><option value="pps">Packets / s</option><option value="topspeed">Top speed (line rate)</option></select></label>
+      <label class="field" id="pValueBox">Value<span class="inline"><input type="number" id="pValue" min="0" step="any">
+        <select id="pUnit"><option>K</option><option selected>M</option><option>G</option></select></span></label>
+      <label class="field">Passes (0 = until stopped)<input type="number" id="pLoop" min="0"></label>
+      <label class="field">Stop after seconds (0 = no limit)<input type="number" id="pDuration" min="0"></label>
+    </div>
+    <label class="check"><input type="checkbox" id="pWire"> Count wire overhead in the bit rate (FCS + preamble + IFG)</label>
+    <label class="check"><input type="checkbox" id="pNocache"> Don't preload the file (for files larger than RAM)</label>
+    <p class="muted">A speed other than original timing rewrites the timestamps into a temporary copy in /dev/shm first. Napatech targets use ntpcap_replay (hardware pacing), interfaces use tcpreplay. Every target replays the same file at the same time.</p>
+  </section>
+
+  <section class="card targets">
+    <h2>Targets</h2>
+    <ul class="tlist" id="targets"></ul>
+    <div class="row" style="flex-wrap:nowrap"><select id="addTarget" style="flex:1;min-width:0;width:100%"></select><button class="btn" id="addTargetBtn">Add</button></div>
+    <p class="muted">The first target is the primary; the others receive an identical copy of every frame (mirror). Changing targets restarts the workers.</p>
+  </section>
+
+  <section class="card logcard pcap-only">
+    <h2>Replay tool output</h2>
+    <pre class="log" id="toolLog">nothing yet</pre>
+  </section>
+
+  <div class="actions">
+    <span class="hint" id="dirtyHint">Settings match the server.</span>
+    <button class="btn" id="revert">Revert</button>
+    <button class="btn primary" id="apply">Apply</button>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+// Point a separately hosted copy of this page at a server with ?api=http://host:8080
+const API = (new URLSearchParams(location.search).get("api") || "").replace(/\/$/, "");
+const $ = (id) => document.getElementById(id);
+let protocols = [], kinds = {}, descs = {};
+let server = null;          // last settings from the server
+let form = null;            // settings being edited
+let dirty = false, running = false;
+let history = [], lastT = 0;
+
+async function api(method, path, body) {
+  const res = await fetch(API + path, { method, headers: body ? { "Content-Type": "application/json" } : {},
+                                        body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+function toast(text, ok = true) {
+  const t = $("toast"); t.textContent = text; t.className = ok ? "ok" : "err";
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => (t.className = ""), ok ? 3000 : 8000);
+}
+const fmt = (n, d = 0) => n == null ? "–" : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
+function bytes(n) { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1000 && i < 4) { n /= 1000; i++; } return fmt(n, i ? 2 : 0) + " " + u[i]; }
+function duration(s) { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`; }
+function splitRate(r) {
+  if (typeof r === "number") { for (const [u, m] of [["G", 1e9], ["M", 1e6], ["K", 1e3]]) if (r >= m) return [r / m, u]; return [r / 1e3, "K"]; }
+  const m = String(r).trim().match(/^([\d.]+)\s*([kmg])?/i);
+  return m ? [parseFloat(m[1]), (m[2] || "M").toUpperCase()] : [100, "M"];
+}
+
+// ---- form <-> settings -------------------------------------------------------------------
+function readForm() {
+  const sm = $("pSpeedMode").value, pv = $("pValue").value || "0";
+  form.pcap_speed = sm === "original" ? "original" : sm === "topspeed" ? "topspeed" : sm === "x" ? "x=" + pv
+                  : sm === "pps" ? "pps=" + pv : pv + $("pUnit").value;
+  form.loop = parseInt($("pLoop").value || "0");
+  form.nocache = $("pNocache").checked;
+  if (form.mode === "pcap") { form.wire = $("pWire").checked; form.duration = parseFloat($("pDuration").value || "0"); return; }
+  form.rate = ($("rate").value || "0") + $("rateUnit").value;
+  form.wire = $("wire").checked;
+  form.fragment_percent = parseFloat($("frag").value || "0");
+  form.mtu = parseInt($("mtu").value || "1500");
+  form.workers = parseInt($("workers").value || "0");
+  form.duration = parseFloat($("duration").value || "0");
+}
+function fillForm() {
+  const [v, u] = splitRate(form.rate);
+  $("rate").value = +v.toFixed(6); $("rateUnit").value = u;
+  $("wire").checked = !!form.wire;
+  $("frag").value = form.fragment_percent; $("fragRange").value = form.fragment_percent;
+  $("fragLabel").textContent = fmt(form.fragment_percent, 1) + " %";
+  $("mtu").value = form.mtu; $("workers").value = form.workers; $("duration").value = form.duration;
+  $("pWire").checked = !!form.wire; $("pDuration").value = form.duration;
+  $("pLoop").value = form.loop; $("pNocache").checked = !!form.nocache;
+  const sp = String(form.pcap_speed || "original").toLowerCase();
+  let m = "rate", val = "", unit = "M";
+  if (sp === "original") m = "original";
+  else if (["topspeed", "top", "max", "linerate"].includes(sp)) m = "topspeed";
+  else if (sp.startsWith("x")) { m = "x"; val = sp.replace(/^x=?/, ""); }
+  else if (sp.startsWith("pps=")) { m = "pps"; val = sp.slice(4); }
+  else { [val, unit] = splitRate(sp); }
+  $("pSpeedMode").value = m; $("pValue").value = val; $("pUnit").value = unit;
+  speedUi(); setModeUi(); renderLayers(); renderTargets(); renderSelected();
+}
+function speedUi() {
+  const m = $("pSpeedMode").value;
+  $("pValueBox").style.visibility = m === "original" || m === "topspeed" ? "hidden" : "visible";
+  $("pUnit").style.display = m === "rate" ? "" : "none";
+  $("pWire").parentElement.style.display = m === "rate" ? "" : "none";
+}
+function setModeUi() {
+  document.body.className = "mode-" + (form.mode || "generate");
+  $("modeGen").className = form.mode === "pcap" ? "" : "on"; $("modePcap").className = form.mode === "pcap" ? "on" : "";
+  $("modeHint").textContent = form.mode === "pcap" ? "Replays a capture file on the targets; settings apply on (re)start."
+    : "Random traffic with the layer stack below; most changes apply live while running.";
+}
+function markDirty() {
+  readForm();
+  dirty = JSON.stringify(normalize(form)) !== JSON.stringify(normalize(server));
+  $("dirtyHint").textContent = dirty ? "Unapplied changes." + (running ? " Apply sends them to the running generator." : "") : "Settings match the server.";
+  $("dirtyHint").className = "hint" + (dirty ? " dirty" : "");
+  $("apply").disabled = !dirty; $("revert").disabled = !dirty;
+  $("fragLabel").textContent = fmt(form.fragment_percent, 1) + " %";
+  renderLayers();
+}
+function normalize(s) {
+  if (!s) return s;
+  const [v, u] = splitRate(s.rate);
+  return { ...s, rate: v * { K: 1e3, M: 1e6, G: 1e9 }[u], fragment_percent: +s.fragment_percent, mtu: +s.mtu,
+           workers: +s.workers, duration: +s.duration, wire: !!s.wire };
+}
+
+// ---- layer stack ---------------------------------------------------------------------------
+function renderLayers() {
+  const ol = $("layers"); ol.innerHTML = "";
+  const layers = form.layers.filter((l) => l !== "none");
+  // the outermost IP tunnel is where fragmentation happens; L2 layers outside it repeat on every fragment
+  const fragAt = layers.findIndex((l) => kinds[l] === "ip-tunnel");
+  layers.forEach((name, i) => {
+    const li = document.createElement("li"); li.className = kinds[name] || "";
+    li.innerHTML = `<span class="name"></span><span class="desc"></span>${i === fragAt && form.fragment_percent > 0 ? '<span class="frag">fragmented here</span>' : ""}
+      <button class="icon" title="Move out" ${i === 0 ? "disabled" : ""}>↑</button>
+      <button class="icon" title="Move in" ${i === layers.length - 1 ? "disabled" : ""}>↓</button>
+      <button class="icon" title="Remove">✕</button>`;
+    li.querySelector(".name").textContent = name;
+    li.querySelector(".desc").textContent = descs[name] || "";
+    const [up, down, del] = li.querySelectorAll("button");
+    up.onclick = () => { [layers[i - 1], layers[i]] = [layers[i], layers[i - 1]]; setLayers(layers); };
+    down.onclick = () => { [layers[i + 1], layers[i]] = [layers[i], layers[i + 1]]; setLayers(layers); };
+    del.onclick = () => { layers.splice(i, 1); setLayers(layers); };
+    ol.appendChild(li);
+  });
+  if (!layers.length) ol.innerHTML = '<li class="muted">no extra layer: plain IP traffic</li>';
+  $("fragNote").textContent = form.fragment_percent > 0
+    ? (fragAt >= 0 ? `The outer IPv4 header of ${layers[fragAt]} is fragmented; layers above it are added to every fragment.`
+                   : "The packet's own IPv4 header is fragmented; the tags are added to every fragment.") : "";
+  const used = new Set(layers), sel = $("addLayer");
+  for (const opt of sel.options) opt.disabled = used.has(opt.value);
+  if (sel.selectedOptions[0] && sel.selectedOptions[0].disabled) {
+    const free = [...sel.options].find((o) => !o.disabled); if (free) sel.value = free.value;
+  }
+}
+function setLayers(layers) { form.layers = layers.length ? layers : ["none"]; markDirty(); }
+function addLayer(outermost) {
+  const name = $("addLayer").value; if (!name) return;
+  const layers = form.layers.filter((l) => l !== "none");
+  if (layers.includes(name)) return toast(`${name} is already in the stack`, false);
+  outermost ? layers.unshift(name) : layers.push(name);
+  setLayers(layers);
+}
+
+// ---- targets -------------------------------------------------------------------------------
+function renderTargets() {
+  const ul = $("targets"); ul.innerHTML = "";
+  form.targets.forEach((t, i) => {
+    const li = document.createElement("li");
+    li.innerHTML = `<span class="role">${i ? "mirror" : "primary"}</span><span class="t"></span>
+      <button class="icon" title="Make primary" ${i ? "" : "disabled"}>★</button><button class="icon" title="Remove">✕</button>`;
+    li.querySelector(".t").textContent = t.startsWith("nt:") ? `Napatech port ${t.slice(3)}` : t;
+    const [prim, del] = li.querySelectorAll("button");
+    prim.onclick = () => { form.targets.splice(i, 1); form.targets.unshift(t); renderTargets(); markDirty(); };
+    del.onclick = () => { form.targets.splice(i, 1); renderTargets(); markDirty(); };
+    ul.appendChild(li);
+  });
+  if (!form.targets.length) ul.innerHTML = '<li class="muted">no target yet: add a Napatech port or an interface</li>';
+  const sel = $("addTarget");
+  for (const opt of sel.options) opt.disabled = form.targets.includes(opt.value);
+  if (sel.selectedOptions[0] && sel.selectedOptions[0].disabled) {
+    const free = [...sel.options].find((o) => !o.disabled); if (free) sel.value = free.value;
+  }
+}
+async function loadTargets() {
+  const t = await api("GET", "/api/targets");
+  const sel = $("addTarget"); sel.innerHTML = "";
+  const group = (label, items) => { const g = document.createElement("optgroup"); g.label = label; items.forEach(([v, text]) => { const o = document.createElement("option"); o.value = v; o.textContent = text; g.appendChild(o); }); sel.appendChild(g); };
+  if (t.napatech_ports.length) group("Napatech", t.napatech_ports.map((p) => ["nt:" + p, `Napatech port ${p}`]));
+  group("Interfaces", t.interfaces.map((i) => [i.name, `${i.name} (${i.state}${i.speed_mbps ? ", " + (i.speed_mbps >= 1000 ? i.speed_mbps / 1000 + "G" : i.speed_mbps + "M") : ""}, mtu ${i.mtu})`]));
+}
+
+// ---- pcap files ----------------------------------------------------------------------------
+let fileInfoFor = null;
+async function renderSelected() {
+  const box = $("selBox"), path = form.pcap_file;
+  if (!path) { box.innerHTML = '<div class="muted">No file selected: upload one, or pick one from the server.</div>'; fileInfoFor = null; return; }
+  if (fileInfoFor === path) return;
+  fileInfoFor = path;
+  box.innerHTML = '<div class="path"></div><div class="muted">reading…</div>';
+  box.querySelector(".path").textContent = path;
+  try {
+    const i = await api("GET", "/api/pcapinfo?path=" + encodeURIComponent(path));
+    if (fileInfoFor !== path) return;
+    box.querySelector(".muted").textContent = `${i.format}, ${bytes(i.size)}, ${fmt(i.frames)} packets${i.partial ? "+ (partial scan)" : ""}, ` +
+      `${i.duration_s >= 1 ? duration(i.duration_s) : fmt(i.duration_s * 1000, 1) + " ms"} captured` + (i.avg_gbps != null ? `, ${fmt(i.avg_gbps * 1000, 1)} Mbit/s average at original timing` : "");
+  } catch (e) { box.querySelector(".muted").textContent = e.message; box.querySelector(".muted").style.color = "var(--warn)"; }
+}
+function selectFile(path) { form.pcap_file = path; renderSelected(); markDirty(); renderUploaded(); renderBrowse(); }
+function fileRow(f, onDelete) {
+  const li = document.createElement("li");
+  li.className = f.path === form.pcap_file ? "sel" : "";
+  li.innerHTML = '<span>📄</span><span class="fname"></span><span class="meta"></span>' + (onDelete ? '<button class="icon" title="Delete">✕</button>' : "");
+  li.querySelector(".fname").textContent = f.name;
+  li.querySelector(".meta").textContent = `${bytes(f.size)} · ${new Date(f.mtime * 1000).toLocaleString()}`;
+  li.onclick = () => selectFile(f.path);
+  if (onDelete) li.querySelector("button").onclick = (ev) => { ev.stopPropagation(); onDelete(f); };
+  return li;
+}
+let uploaded = { files: [] };
+async function loadUploaded() { uploaded = await api("GET", "/api/files"); $("uploadDir").textContent = "saved on the server in " + uploaded.folder; renderUploaded(); }
+function renderUploaded() {
+  const ul = $("uploadedList"); ul.innerHTML = "";
+  uploaded.files.forEach((f) => ul.appendChild(fileRow(f, async (f) => {
+    if (!confirm(`Delete ${f.name} from the server?`)) return;
+    try { uploaded = await api("DELETE", "/api/files/" + encodeURIComponent(f.name)); renderUploaded(); toast("Deleted " + f.name); }
+    catch (e) { toast(e.message, false); }
+  })));
+  if (!uploaded.files.length) ul.innerHTML = '<li class="muted" style="cursor:default">no uploads yet</li>';
+}
+let browsing = null;
+async function loadBrowse(path) {
+  try { browsing = await api("GET", "/api/browse" + (path ? "?path=" + encodeURIComponent(path) : "")); renderBrowse(); }
+  catch (e) { toast(e.message, false); }
+}
+function renderBrowse() {
+  if (!browsing) return;
+  const c = $("crumbs"); c.innerHTML = "";
+  const root = browsing.root, rel = browsing.path.slice(root.length).split("/").filter(Boolean);
+  const link = (text, path) => { const a = document.createElement("a"); a.textContent = text; a.onclick = () => loadBrowse(path); c.appendChild(a); };
+  link(root, root);
+  let acc = root.replace(/\/$/, "");
+  for (const part of rel) { acc += "/" + part; c.appendChild(document.createTextNode(" / ")); link(part, acc); }
+  const ul = $("browseList"); ul.innerHTML = "";
+  if (browsing.parent) { const li = document.createElement("li"); li.innerHTML = '<span>⬆</span><span class="fname">..</span>'; li.onclick = () => loadBrowse(browsing.parent); ul.appendChild(li); }
+  for (const d of browsing.dirs) {
+    const li = document.createElement("li"); li.innerHTML = '<span>📁</span><span class="fname"></span>';
+    li.querySelector(".fname").textContent = d; li.onclick = () => loadBrowse(browsing.path.replace(/\/$/, "") + "/" + d); ul.appendChild(li);
+  }
+  browsing.files.forEach((f) => ul.appendChild(fileRow(f)));
+  if (!browsing.dirs.length && !browsing.files.length) ul.innerHTML += '<li class="muted" style="cursor:default">no folders or pcap files here</li>';
+}
+function upload(file) {
+  if (!file) return;
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", API + "/api/files?name=" + encodeURIComponent(file.name));
+  $("upProgress").hidden = false; $("upProgress").value = 0; $("upText").textContent = `uploading ${file.name}…`;
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) { $("upProgress").value = e.loaded / e.total; $("upText").textContent = `uploading ${file.name}: ${bytes(e.loaded)} of ${bytes(e.total)}`; } };
+  xhr.onload = async () => {
+    $("upProgress").hidden = true;
+    let data = {}; try { data = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+    if (xhr.status !== 200) { $("upText").textContent = ""; return toast("Upload failed: " + (data.error || xhr.statusText), false); }
+    $("upText").textContent = `uploaded ${data.name} (${bytes(data.size)})`;
+    toast("Uploaded " + data.name + " and selected it.");
+    selectFile(data.path); loadUploaded();
+  };
+  xhr.onerror = () => { $("upProgress").hidden = true; toast("Upload failed: server not reachable", false); };
+  xhr.send(file);
+}
+function showTab(name) {
+  for (const t of ["Upload", "Uploaded", "Browse"]) { $("tab" + t).className = t === name ? "on" : ""; $("pane" + t).hidden = t !== name; }
+  if (name === "Uploaded") loadUploaded();
+  if (name === "Browse" && !browsing) loadBrowse("");
+}
+
+// ---- status + chart ----------------------------------------------------------------------
+function renderState(s) {
+  running = s.running;
+  $("pill").textContent = running ? "running" : "stopped"; $("pill").className = "pill" + (running ? " on" : "");
+  $("message").textContent = s.message || "";
+  $("startstop").textContent = running ? "Stop" : "Start";
+  $("startstop").className = "btn " + (running ? "danger" : "primary");
+  const st = s.stats || {};
+  $("k-gbps").textContent = running ? fmt(st.gbps, 3) + " G" : "–";
+  $("k-target").textContent = "target " + fmt(st.target_gbps ?? normalize(s.settings).rate / 1e9, 3) + " Gbit/s";
+  $("k-fps").textContent = running ? fmt(st.fps) : "–";
+  $("k-gps").textContent = (running ? fmt(st.gps) : "–") + " groups/s";
+  $("k-frag").textContent = running ? fmt(st.frag_pct, 2) + " %" : "–";
+  $("k-fragt").textContent = "target " + fmt(s.settings.fragment_percent, 1) + " %";
+  $("k-groups").textContent = st.groups != null ? fmt(st.groups) : "–";
+  $("k-bytes").textContent = st.bytes != null ? bytes(st.bytes) + ", " + fmt(st.frames) + " frames" : "groups";
+  $("k-errors").textContent = st.errors != null ? fmt(st.errors) : "–";
+  $("k-applied").textContent = running ? (s.applied ? "all workers on the latest settings" : "workers switching to new settings…") : "";
+  $("k-uptime").textContent = running ? duration(s.uptime) : "–";
+  $("k-workers").textContent = running ? `${s.workers} worker(s) → ${s.targets.join(", ")}` : "";
+  const pc = s.pcap;
+  if (pc && s.settings.mode === "pcap") {
+    const info = pc.info || {};
+    $("p-state").textContent = running ? pc.state : pc.state === "failed" ? "failed" : pc.state === "finished" ? "done" : "–";
+    $("p-tools").textContent = (pc.tools || []).map((t) => `${t.target}: ${t.running ? "running" : "exit " + t.exit}`).join(", ") || (pc.error || "–");
+    $("p-rate").textContent = pc.expected_gbps != null ? fmt(pc.expected_gbps, 3) + " G" : "–";
+    $("p-pass").textContent = info.per_pass_s != null ? duration(info.per_pass_s) : "–";
+    if (info.per_pass_s != null && info.per_pass_s < 1) $("p-pass").textContent = fmt(info.per_pass_s * 1000, 1) + " ms";
+    $("p-frames").textContent = info.frames != null ? `${fmt(info.frames)} frames, ${bytes(info.bytes)}${info.partial ? " (partial scan)" : ""}` : "–";
+    $("p-passes").textContent = pc.passes_done != null ? fmt(pc.passes_done) : "–";
+    $("p-loop").textContent = s.settings.loop ? `of ${s.settings.loop}` : "until stopped";
+    $("p-elapsed").textContent = pc.elapsed != null ? duration(pc.elapsed) : "–";
+    $("p-since").textContent = s.settings.duration ? `stops after ${s.settings.duration}s` : "";
+    $("p-size").textContent = pc.file ? pc.file.split("/").pop() : "–";
+    $("p-file").textContent = pc.file ? pc.file.slice(0, pc.file.lastIndexOf("/") + 1) : "–";
+    const log = $("toolLog"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+    log.textContent = (pc.log || []).join("\n") || "nothing yet";
+    if (atEnd) log.scrollTop = log.scrollHeight;              // follow new lines unless scrolled up
+  } else if (s.settings.mode === "pcap") { $("p-state").textContent = "–"; $("toolLog").textContent = "nothing yet"; }
+  if (!dirty && JSON.stringify(s.settings) !== JSON.stringify(server)) {     // changed elsewhere (API, other tab)
+    server = s.settings; form = structuredClone(server); fillForm(); markDirty();
+  } else server = s.settings;
+}
+function drawChart() {
+  const c = $("chart"), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const css = getComputedStyle(document.documentElement), color = (v) => css.getPropertyValue(v).trim();
+  const now = Date.now() / 1000, span = 600, left = 44, bottom = h - 18;
+  const pts = history.filter((p) => p.t > now - span);
+  const maxY = Math.max(0.001, ...pts.map((p) => Math.max(p.gbps, p.target_gbps))) * 1.15;
+  const x = (t) => left + (w - left - 6) * (1 - (now - t) / span), y = (v) => bottom - (bottom - 8) * v / maxY;
+  g.font = "11px system-ui, sans-serif"; g.fillStyle = color("--muted"); g.strokeStyle = color("--line"); g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = maxY * i / 4; g.beginPath(); g.moveTo(left, y(v)); g.lineTo(w - 6, y(v)); g.stroke();
+    g.fillText(v.toFixed(v < 1 ? 2 : 1), 4, y(v) + 4);
+  }
+  ["-10m", "-5m", "now"].forEach((l, i) => g.fillText(l, left + (w - left - 30) * i / 2, h - 3));
+  const line = (key, stroke, width, dash) => {
+    g.strokeStyle = stroke; g.lineWidth = width; g.setLineDash(dash); g.beginPath();
+    let prev = null;
+    for (const p of pts) {                       // break the line where samples are missing (stopped)
+      if (prev && p.t - prev.t > 3) g.moveTo(x(p.t), y(p[key])); else if (!prev) g.moveTo(x(p.t), y(p[key])); else g.lineTo(x(p.t), y(p[key]));
+      prev = p;
+    }
+    g.stroke(); g.setLineDash([]);
+  };
+  line("target_gbps", color("--chart-target"), 1.5, [4, 4]);
+  line("gbps", color("--accent"), 2, []);
+}
+async function poll() {
+  try {
+    renderState(await api("GET", "/api/state"));
+    const fresh = await api("GET", "/api/stats?since=" + lastT);
+    if (fresh.length) { history.push(...fresh); lastT = fresh[fresh.length - 1].t; history = history.filter((p) => p.t > Date.now() / 1000 - 600); }
+    drawChart();
+  } catch (e) { $("message").textContent = "server not reachable: " + e.message; $("pill").textContent = "offline"; $("pill").className = "pill"; }
+}
+
+// ---- actions -------------------------------------------------------------------------------
+async function apply() {
+  readForm();
+  try {
+    const r = await api("PUT", "/api/config", form);
+    server = r.settings; form = structuredClone(server); dirty = false; fillForm(); markDirty();
+    toast({ live: "Applied live to the running generator.",
+            restarted: form.mode === "pcap" ? "Applied: the replay restarted with the new settings." : "Applied: workers restarted (targets / worker count changed).",
+            saved: "Saved. They take effect on Start.", unchanged: "Nothing changed." }[r.applied_as] || "Applied.");
+  } catch (e) { toast(e.message, false); }
+}
+async function startStop() {
+  $("startstop").disabled = true;
+  try {
+    if (running) { await api("POST", "/api/stop"); toast("Stopped."); }
+    else { readForm(); const r = await api("POST", "/api/start", dirty ? form : undefined); server = r.settings; form = structuredClone(server); fillForm(); markDirty(); toast("Started."); }
+  } catch (e) { toast(e.message, false); }
+  $("startstop").disabled = false; poll();
+}
+
+async function init() {
+  protocols = await api("GET", "/api/protocols");
+  protocols.forEach((p) => { kinds[p.name] = p.kind; descs[p.name] = p.description; });
+  const sel = $("addLayer");
+  for (const [label, kind] of [["L2 tags / headers", "l2"], ["IP tunnels", "ip-tunnel"]]) {
+    const g = document.createElement("optgroup"); g.label = label;
+    protocols.filter((p) => p.kind === kind && p.name !== "none").forEach((p) => { const o = document.createElement("option"); o.value = p.name; o.textContent = `${p.name} – ${p.description}`; g.appendChild(o); });
+    sel.appendChild(g);
+  }
+  await loadTargets();                         // before the form, so renderTargets can mark used ones
+  const s = await api("GET", "/api/state");
+  server = s.settings; form = structuredClone(server); fillForm(); markDirty(); renderState(s);
+  history = await api("GET", "/api/stats?since=0"); if (history.length) lastT = history[history.length - 1].t;
+  drawChart();
+  for (const id of ["rate", "rateUnit", "wire", "frag", "mtu", "workers", "duration"]) $(id).addEventListener("input", markDirty);
+  $("fragRange").addEventListener("input", () => { $("frag").value = $("fragRange").value; markDirty(); });
+  $("frag").addEventListener("input", () => { $("fragRange").value = $("frag").value; });
+  $("addOuter").onclick = () => addLayer(true);
+  $("addInner").onclick = () => addLayer(false);
+  $("addTargetBtn").onclick = () => { const v = $("addTarget").value; if (v && !form.targets.includes(v)) { form.targets.push(v); renderTargets(); markDirty(); } };
+  $("apply").onclick = apply;
+  $("revert").onclick = () => { form = structuredClone(server); fillForm(); markDirty(); };
+  $("startstop").onclick = startStop;
+  $("modeGen").onclick = () => { form.mode = "generate"; setModeUi(); markDirty(); };
+  $("modePcap").onclick = () => { form.mode = "pcap"; setModeUi(); markDirty(); renderSelected(); };
+  for (const id of ["pValue", "pUnit", "pLoop", "pDuration", "pWire", "pNocache"]) $(id).addEventListener("input", markDirty);
+  $("pSpeedMode").addEventListener("input", () => { speedUi(); markDirty(); });
+  $("tabUpload").onclick = () => showTab("Upload");
+  $("tabUploaded").onclick = () => showTab("Uploaded");
+  $("tabBrowse").onclick = () => showTab("Browse");
+  $("fileInput").addEventListener("change", (e) => { upload(e.target.files[0]); e.target.value = ""; });
+  const drop = $("drop");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload(e.dataTransfer.files[0]); });
+  loadUploaded().catch(() => 0);
+  window.addEventListener("resize", drawChart);
+  setInterval(poll, 1000);
+}
+init().catch((e) => toast("cannot load: " + e.message, false));
+</script>
+</body>
+</html>
